@@ -1627,6 +1627,7 @@ async fn smtp_test(
 async fn smtp_read_line(
     r: &mut tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
 ) -> Result<String, String> {
+    use tokio::io::AsyncBufReadExt;
     let mut acc = String::new();
     loop {
         let mut line = String::new();
@@ -1645,6 +1646,11 @@ async fn smtp_read_line(
     }
 }
 
+async fn smtp_write(w: &mut tokio::net::tcp::OwnedWriteHalf, s: &str) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    w.write_all(s.as_bytes()).await.map_err(|e| e.to_string())
+}
+
 async fn smtp_send(
     host: &str,
     port: u16,
@@ -1655,7 +1661,7 @@ async fn smtp_send(
     subject: &str,
     body: &str,
 ) -> Result<(), String> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::BufReader;
     use tokio::net::TcpStream;
     let stream = TcpStream::connect((host, port))
         .await
@@ -1666,42 +1672,39 @@ async fn smtp_send(
     if !g.starts_with("220") {
         return Err(format!("握手失败: {}", g.trim()));
     }
-    let send = |w: &mut tokio::net::tcp::OwnedWriteHalf, s: String| async move {
-        w.write_all(s.as_bytes()).await.map_err(|e| e.to_string())
-    };
-    send(&mut w, "EHLO rustdesk\r\n".into()).await?;
+    smtp_write(&mut w, "EHLO rustdesk\r\n").await?;
     let e = smtp_read_line(&mut r).await?;
     if !e.starts_with("250") {
         return Err(format!("EHLO 失败: {}", e.trim()));
     }
     if !user.is_empty() {
-        send(&mut w, "AUTH LOGIN\r\n".into()).await?;
+        smtp_write(&mut w, "AUTH LOGIN\r\n").await?;
         let a = smtp_read_line(&mut r).await?;
         if !a.starts_with("334") {
             return Err(format!("AUTH 失败: {}", a.trim()));
         }
-        send(&mut w, format!("{}\r\n", base64::encode(user))).await?;
+        smtp_write(&mut w, &format!("{}\r\n", base64::encode(user))).await?;
         let a = smtp_read_line(&mut r).await?;
         if !a.starts_with("334") {
             return Err(format!("AUTH 失败: {}", a.trim()));
         }
-        send(&mut w, format!("{}\r\n", base64::encode(pass))).await?;
+        smtp_write(&mut w, &format!("{}\r\n", base64::encode(pass))).await?;
         let a = smtp_read_line(&mut r).await?;
         if !a.starts_with("235") {
             return Err(format!("AUTH 失败: {}", a.trim()));
         }
     }
-    send(&mut w, format!("MAIL FROM:<{}>\r\n", from)).await?;
+    smtp_write(&mut w, &format!("MAIL FROM:<{}>\r\n", from)).await?;
     let m = smtp_read_line(&mut r).await?;
     if !m.starts_with("250") {
         return Err(format!("MAIL FROM 失败: {}", m.trim()));
     }
-    send(&mut w, format!("RCPT TO:<{}>\r\n", to)).await?;
+    smtp_write(&mut w, &format!("RCPT TO:<{}>\r\n", to)).await?;
     let m = smtp_read_line(&mut r).await?;
     if !m.starts_with("250") {
         return Err(format!("RCPT TO 失败: {}", m.trim()));
     }
-    send(&mut w, "DATA\r\n".into()).await?;
+    smtp_write(&mut w, "DATA\r\n").await?;
     let m = smtp_read_line(&mut r).await?;
     if !m.starts_with("354") {
         return Err(format!("DATA 失败: {}", m.trim()));
@@ -1713,12 +1716,12 @@ async fn smtp_send(
         base64::encode(subject),
         body
     );
-    send(&mut w, msg).await?;
+    smtp_write(&mut w, &msg).await?;
     let d = smtp_read_line(&mut r).await?;
     if !d.starts_with("250") {
         return Err(format!("发送失败: {}", d.trim()));
     }
-    let _ = send(&mut w, "QUIT\r\n".into()).await;
+    let _ = smtp_write(&mut w, "QUIT\r\n").await;
     Ok(())
 }
 
