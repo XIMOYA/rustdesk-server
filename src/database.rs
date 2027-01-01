@@ -159,11 +159,206 @@ impl Database {
                 key text primary key not null,
                 note varchar(200) not null default(''),
                 created_at datetime not null default(current_timestamp)
+            );
+            create table if not exists user_group (
+                guid blob primary key not null,
+                name varchar(100) not null unique,
+                created_at datetime not null default(current_timestamp)
+            );
+            create table if not exists user_group_member (
+                user_guid blob not null,
+                group_guid blob not null,
+                primary key (user_guid, group_guid)
+            );
+            create table if not exists user_group_access (
+                group_guid blob not null,
+                device_group_guid blob not null,
+                primary key (group_guid, device_group_guid)
+            );
+            create table if not exists settings (
+                k text primary key not null,
+                v text not null default('')
             );",
         )
         .execute(self.pool.get().await?.deref_mut())
         .await?;
         Ok(())
+    }
+
+    // ---- 用户组 / 访问控制 / 设置 ----
+
+    // (guid, name, created_at)
+    pub async fn list_user_groups(&self) -> ResultType<Vec<(Vec<u8>, String, String)>> {
+        let rows = sqlx::query(
+            "select guid, name, cast(created_at as text) as created_at from user_group order by name",
+        )
+        .fetch_all(self.pool.get().await?.deref_mut())
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push((
+                r.try_get::<Vec<u8>, _>("guid")?,
+                r.try_get::<String, _>("name")?,
+                r.try_get::<String, _>("created_at")?,
+            ));
+        }
+        Ok(out)
+    }
+
+    // (user_group_guid, user_guid)
+    pub async fn list_user_group_members(&self) -> ResultType<Vec<(Vec<u8>, Vec<u8>)>> {
+        let rows = sqlx::query("select user_guid, group_guid from user_group_member")
+            .fetch_all(self.pool.get().await?.deref_mut())
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push((
+                r.try_get::<Vec<u8>, _>("group_guid")?,
+                r.try_get::<Vec<u8>, _>("user_guid")?,
+            ));
+        }
+        Ok(out)
+    }
+
+    // (user_group_guid, device_group_guid)
+    pub async fn list_user_group_access(&self) -> ResultType<Vec<(Vec<u8>, Vec<u8>)>> {
+        let rows = sqlx::query("select group_guid, device_group_guid from user_group_access")
+            .fetch_all(self.pool.get().await?.deref_mut())
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push((
+                r.try_get::<Vec<u8>, _>("group_guid")?,
+                r.try_get::<Vec<u8>, _>("device_group_guid")?,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub async fn add_user_group(&self, name: &str) -> ResultType<Vec<u8>> {
+        let guid = uuid::Uuid::new_v4().as_bytes().to_vec();
+        sqlx::query("insert into user_group(guid, name) values(?, ?)")
+            .bind(&guid)
+            .bind(name)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(guid)
+    }
+
+    pub async fn rename_user_group(&self, guid: &[u8], name: &str) -> ResultType<()> {
+        sqlx::query("update user_group set name = ? where guid = ?")
+            .bind(name)
+            .bind(guid)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_user_group(&self, guid: &[u8]) -> ResultType<()> {
+        sqlx::query("delete from user_group_member where group_guid = ?")
+            .bind(guid)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        sqlx::query("delete from user_group_access where group_guid = ?")
+            .bind(guid)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        sqlx::query("delete from user_group where guid = ?")
+            .bind(guid)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_user_group_members(&self, guid: &[u8], users: &[Vec<u8>]) -> ResultType<()> {
+        sqlx::query("delete from user_group_member where group_guid = ?")
+            .bind(guid)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        for u in users {
+            sqlx::query("insert or ignore into user_group_member(user_guid, group_guid) values(?, ?)")
+                .bind(u)
+                .bind(guid)
+                .execute(self.pool.get().await?.deref_mut())
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn set_user_group_access(&self, guid: &[u8], device_groups: &[Vec<u8>]) -> ResultType<()> {
+        sqlx::query("delete from user_group_access where group_guid = ?")
+            .bind(guid)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        for g in device_groups {
+            sqlx::query("insert or ignore into user_group_access(group_guid, device_group_guid) values(?, ?)")
+                .bind(guid)
+                .bind(g)
+                .execute(self.pool.get().await?.deref_mut())
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn get_setting(&self, k: &str) -> ResultType<Option<String>> {
+        let rows = sqlx::query("select v from settings where k = ?")
+            .bind(k)
+            .fetch_all(self.pool.get().await?.deref_mut())
+            .await?;
+        if let Some(r) = rows.first() {
+            return Ok(Some(r.try_get::<String, _>("v")?));
+        }
+        Ok(None)
+    }
+
+    pub async fn set_setting(&self, k: &str, v: &str) -> ResultType<()> {
+        sqlx::query("insert into settings(k, v) values(?, ?) on conflict(k) do update set v = excluded.v")
+            .bind(k)
+            .bind(v)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(())
+    }
+
+    // 访问控制: 登录用户的组 -> 允许访问的设备组; 设备不在任何组 -> 允许
+    pub async fn access_allowed(&self, token: &str, target_id: &str) -> ResultType<bool> {
+        let rows = sqlx::query(
+            "select u.guid as ug, g.guid as gg from api_token t join app_user u on u.guid = t.user_guid
+             join user_group_member m on m.user_guid = u.guid
+             join user_group g on g.guid = m.group_guid
+             where t.token = ?",
+        )
+        .bind(token)
+        .fetch_all(self.pool.get().await?.deref_mut())
+        .await?;
+        if rows.is_empty() {
+            // 未登录 / token 无效 / 用户不在任何用户组
+            return Ok(false);
+        }
+        // 目标设备的分组
+        let dg = sqlx::query("select group_guid from device_group_member where peer_id = ?")
+            .bind(target_id)
+            .fetch_all(self.pool.get().await?.deref_mut())
+            .await?;
+        let Some(dgr) = dg.first() else {
+            // 设备没分组 -> 不限制
+            return Ok(true);
+        };
+        let target_group: Vec<u8> = dgr.try_get::<Vec<u8>, _>("group_guid")?;
+        let mut allowed = false;
+        for r in rows {
+            let gg: Vec<u8> = r.try_get::<Vec<u8>, _>("gg")?;
+            let hit = sqlx::query("select 1 as x from user_group_access where group_guid = ? and device_group_guid = ?")
+                .bind(&gg)
+                .bind(&target_group)
+                .fetch_all(self.pool.get().await?.deref_mut())
+                .await?;
+            if !hit.is_empty() {
+                allowed = true;
+                break;
+            }
+        }
+        Ok(allowed)
     }
 
     // 全局策略: (config_options json, updated_at unix 秒)

@@ -93,4 +93,26 @@ export const api = {
     request('/api/api-keys', { method: 'POST', body: JSON.stringify({ note }) }),
   deleteApiKey: (key) =>
     request('/api/api-keys/delete', { method: 'POST', body: JSON.stringify({ key }) }),
+  userGroups: () => request('/api/user-groups'),
+  createUserGroup: (name) =>
+    request('/api/user-groups', { method: 'POST', body: JSON.stringify({ name }) }),
+  renameUserGroup: (guid, name) =>
+    request(`/api/user-groups/${guid}/rename`, {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+  deleteUserGroup: (guid) =>
+    request(`/api/user-groups/${guid}/delete`, { method: 'POST' }),
+  setUserGroupMembers: (guid, users) =>
+    request(`/api/user-groups/${guid}/members`, {
+      method: 'POST',
+      body: JSON.stringify({ users }),
+    }),
+  setUserGroupAccess: (guid, groups) =>
+    request(`/api/user-groups/${guid}/access`, {
+      method: 'POST',
+      body: JSON.stringify({ groups }),
+    }),
+  settings: () => request('/api/settings'),
+  setSettings: (s) => request('/api/settings', { method: 'POST', body: JSON.stringify(s) }),
 }

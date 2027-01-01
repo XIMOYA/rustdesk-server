@@ -781,6 +781,36 @@ impl RendezvousServer {
             });
             return Ok((msg_out, None));
         }
+        // 访问控制: 开启后, 已登录用户(带 token)按用户组授权校验; 未登录一律拒绝
+        if let Ok(Some(v)) = self.pm.db.get_setting("access_control").await {
+            if v == "1" {
+                let allowed = if ph.token.is_empty() {
+                    false
+                } else {
+                    self.pm.db.access_allowed(&ph.token, &ph.id).await.unwrap_or(false)
+                };
+                if !allowed {
+                    log::warn!(
+                        "access control: deny {} -> {} (token: {})",
+                        addr,
+                        ph.id,
+                        if ph.token.is_empty() { "无" } else { "有" }
+                    );
+                    allow_err!(
+                        self.pm
+                            .db
+                            .add_conn_log(&log_from_ip, &ph.id, &conn_type, "denied")
+                            .await
+                    );
+                    let mut msg_out = RendezvousMessage::new();
+                    msg_out.set_punch_hole_response(PunchHoleResponse {
+                        failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
+                        ..Default::default()
+                    });
+                    return Ok((msg_out, None));
+                }
+            }
+        }
         let id = ph.id;
         // punch hole request from A, relay to B,
         // check if in same intranet first,

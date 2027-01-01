@@ -1125,6 +1125,210 @@ async fn api_key_delete(
     }
 }
 
+// ---- 用户组与访问控制 ----
+
+async fn user_groups(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let groups = st.pm.db.list_user_groups().await.unwrap_or_default();
+    let members = st.pm.db.list_user_group_members().await.unwrap_or_default();
+    let access = st.pm.db.list_user_group_access().await.unwrap_or_default();
+    let list: Vec<Value> = groups
+        .into_iter()
+        .map(|(guid, name, created_at)| {
+            let ghex = hex(&guid);
+            let m: Vec<String> = members
+                .iter()
+                .filter(|(g, _)| hex(g) == ghex)
+                .map(|(_, u)| hex(u))
+                .collect();
+            let a: Vec<String> = access
+                .iter()
+                .filter(|(g, _)| hex(g) == ghex)
+                .map(|(_, dg)| hex(dg))
+                .collect();
+            json!({
+                "guid": ghex, "name": name, "created_at": created_at,
+                "members": m, "access": a,
+            })
+        })
+        .collect();
+    Json(json!({ "groups": list })).into_response()
+}
+
+async fn user_group_create(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(req): Json<NameReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "名称不能为空" }))).into_response();
+    }
+    match st.pm.db.add_user_group(&name).await {
+        Ok(guid) => {
+            audit(&st, "user_group.create", &name).await;
+            Json(json!({ "ok": true, "guid": hex(&guid) })).into_response()
+        }
+        Err(err) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err.to_string() }))).into_response()
+        }
+    }
+}
+
+async fn user_group_rename(
+    Extension(st): Extension<Arc<WebState>>,
+    Path(guid): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<NameReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let Some(g) = unhex(&guid) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "guid 不合法" }))).into_response();
+    };
+    match st.pm.db.rename_user_group(&g, req.name.trim()).await {
+        Ok(_) => {
+            audit(&st, "user_group.rename", &format!("{} -> {}", guid, req.name)).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(err) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err.to_string() }))).into_response()
+        }
+    }
+}
+
+async fn user_group_delete(
+    Extension(st): Extension<Arc<WebState>>,
+    Path(guid): Path<String>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let Some(g) = unhex(&guid) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "guid 不合法" }))).into_response();
+    };
+    match st.pm.db.delete_user_group(&g).await {
+        Ok(_) => {
+            audit(&st, "user_group.delete", &guid).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(err) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err.to_string() }))).into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct IdsReq {
+    users: Vec<String>,
+}
+
+async fn user_group_members(
+    Extension(st): Extension<Arc<WebState>>,
+    Path(guid): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<IdsReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let Some(g) = unhex(&guid) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "guid 不合法" }))).into_response();
+    };
+    let users: Vec<Vec<u8>> = req.users.iter().filter_map(|x| unhex(x)).collect();
+    match st.pm.db.set_user_group_members(&g, &users).await {
+        Ok(_) => {
+            audit(&st, "user_group.members", &format!("{} ({} 人)", guid, users.len())).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(err) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err.to_string() }))).into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct AccessReq {
+    groups: Vec<String>,
+}
+
+async fn user_group_access(
+    Extension(st): Extension<Arc<WebState>>,
+    Path(guid): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<AccessReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let Some(g) = unhex(&guid) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "guid 不合法" }))).into_response();
+    };
+    let dgs: Vec<Vec<u8>> = req.groups.iter().filter_map(|x| unhex(x)).collect();
+    match st.pm.db.set_user_group_access(&g, &dgs).await {
+        Ok(_) => {
+            audit(&st, "user_group.access", &format!("{} ({} 个设备组)", guid, dgs.len())).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(err) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err.to_string() }))).into_response()
+        }
+    }
+}
+
+async fn settings_get(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let ac = st
+        .pm
+        .db
+        .get_setting("access_control")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "0".to_string());
+    Json(json!({ "access_control": ac })).into_response()
+}
+
+#[derive(Deserialize)]
+struct SettingsReq {
+    access_control: String,
+}
+
+async fn settings_set(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(req): Json<SettingsReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let v = if req.access_control == "1" { "1" } else { "0" };
+    match st.pm.db.set_setting("access_control", v).await {
+        Ok(_) => {
+            audit(&st, "settings.access_control", v).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(err) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err.to_string() }))).into_response()
+        }
+    }
+}
+
 pub async fn start(pm: PeerMap, port: u16, web_dir: String, password: String) -> ResultType<()> {
     let api_keys: HashSet<String> = pm
         .db
@@ -1170,6 +1374,12 @@ pub async fn start(pm: PeerMap, port: u16, web_dir: String, password: String) ->
         .route("/api/strategy", get(strategy_get).post(strategy_set))
         .route("/api/api-keys", get(api_keys_list).post(api_key_create))
         .route("/api/api-keys/delete", post(api_key_delete))
+        .route("/api/user-groups", get(user_groups).post(user_group_create))
+        .route("/api/user-groups/:guid/rename", post(user_group_rename))
+        .route("/api/user-groups/:guid/delete", post(user_group_delete))
+        .route("/api/user-groups/:guid/members", post(user_group_members))
+        .route("/api/user-groups/:guid/access", post(user_group_access))
+        .route("/api/settings", get(settings_get).post(settings_set))
         .fallback(static_files.into_service())
         .layer(Extension(state));
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
