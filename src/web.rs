@@ -63,11 +63,27 @@ struct LoginReq {
     password: String,
 }
 
+// 同一个 /api/login 两种用法:
+// - 管理台: {"password": "..."}  -> {"token": "..."}
+// - RustDesk 客户端: {"username","password",...} -> {access_token, type, user}
 async fn login(
     Extension(st): Extension<Arc<WebState>>,
-    Json(req): Json<LoginReq>,
+    Json(body): Json<Value>,
 ) -> impl IntoResponse {
-    if req.password != st.password {
+    let password = body
+        .get("password")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let username = body
+        .get("username")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if !username.is_empty() {
+        return client_login(st, username, password).await;
+    }
+    if password != st.password {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "密码不正确" }))).into_response();
     }
     let token = new_token();
@@ -76,6 +92,66 @@ async fn login(
     }
     audit(&st, "login", "管理台登录").await;
     Json(json!({ "token": token })).into_response()
+}
+
+async fn client_login(st: Arc<WebState>, username: String, password: String) -> Response {
+    let fail = || (StatusCode::UNAUTHORIZED, Json(json!({ "error": "用户名或密码错误" }))).into_response();
+    let Ok(Some((guid, uname, hash, display_name, email, note, is_admin, status))) =
+        st.pm.db.get_user_by_username(&username).await
+    else {
+        return fail();
+    };
+    if status != 1 {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "账号已禁用" }))).into_response();
+    }
+    if !bcrypt::verify(&password, &hash).unwrap_or(false) {
+        return fail();
+    }
+    let token = new_token();
+    if let Err(err) = st.pm.db.add_api_token(&token, &guid).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response();
+    }
+    audit(&st, "client.login", &uname).await;
+    Json(json!({
+        "access_token": token,
+        "type": "access_token",
+        "user": user_payload(&uname, &display_name, &email, &note, is_admin != 0, status),
+    }))
+    .into_response()
+}
+
+fn user_payload(name: &str, display_name: &str, email: &str, note: &str, is_admin: bool, status: i64) -> Value {
+    json!({
+        "name": name,
+        "display_name": display_name,
+        "avatar": "",
+        "email": email,
+        "note": note,
+        "verifier": "",
+        "status": status,
+        "is_admin": is_admin,
+    })
+}
+
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|s| s.to_string())
+}
+
+// 客户端 token -> 用户行 (guid, username, display_name, email, note, is_admin, status)
+async fn token_user(
+    st: &WebState,
+    headers: &HeaderMap,
+) -> Option<(Vec<u8>, String, String, String, String, i64, i64)> {
+    let token = bearer(headers)?;
+    st.pm.db.get_user_by_token(&token).await.ok().flatten()
 }
 
 // ::ffff:1.2.3.4 -> 1.2.3.4
@@ -95,12 +171,18 @@ fn info_ip(info: &str) -> String {
 }
 
 async fn peers(Extension(st): Extension<Arc<WebState>>, headers: HeaderMap) -> impl IntoResponse {
-    if !is_authed(&st, &headers) {
+    if !is_authed(&st, &headers) && token_user(&st, &headers).await.is_none() {
         return unauthorized().into_response();
     }
     let mut mem: HashMap<String, (i64, SocketAddr, String)> = HashMap::new();
     for (id, addr, ms, ip) in st.pm.list_in_memory().await {
         mem.insert(id, (ms, addr, ip));
+    }
+    let mut dinfo: HashMap<String, (String, String, String, String)> = HashMap::new();
+    for (pid, hostname, os, username, version) in
+        st.pm.db.list_device_info().await.unwrap_or_default()
+    {
+        dinfo.insert(pid, (hostname, os, username, version));
     }
     let mut groups: HashMap<Vec<u8>, String> = HashMap::new();
     for (guid, name, _created_at, _members) in st.pm.db.list_groups().await.unwrap_or_default() {
@@ -125,6 +207,7 @@ async fn peers(Extension(st): Extension<Arc<WebState>>, headers: HeaderMap) -> i
             Some(g) => (hex(g), groups.get(g).cloned().unwrap_or_default()),
             None => (String::new(), String::new()),
         };
+        let (hostname, os, username, version) = dinfo.get(&id).cloned().unwrap_or_default();
         out.push(json!({
             "id": id,
             "note": note.unwrap_or_default(),
@@ -135,6 +218,10 @@ async fn peers(Extension(st): Extension<Arc<WebState>>, headers: HeaderMap) -> i
             "created_at": created_at,
             "group_guid": group_guid,
             "group": group,
+            "hostname": hostname,
+            "os": os,
+            "username": username,
+            "version": version,
         }));
     }
     // 在线的排前面
@@ -148,8 +235,35 @@ async fn peers(Extension(st): Extension<Arc<WebState>>, headers: HeaderMap) -> i
         .iter()
         .filter(|p| p["online"].as_bool().unwrap_or(false))
         .count();
+    // 客户端的「我的设备」格式
+    let client_data: Vec<Value> = out
+        .iter()
+        .map(|p| {
+            let id = p["id"].clone();
+            let hostname = p["hostname"].as_str().unwrap_or("");
+            let device_name = if hostname.is_empty() {
+                id.clone()
+            } else {
+                p["hostname"].clone()
+            };
+            json!({
+                "id": id,
+                "info": {
+                    "device_name": device_name,
+                    "username": p["username"],
+                    "os": p["os"],
+                },
+                "status": 1,
+                "user": "",
+                "user_name": "",
+                "device_group_name": p["group"],
+                "note": p["note"],
+            })
+        })
+        .collect();
     Json(json!({
         "peers": out,
+        "data": client_data,
         "online": online,
         "total": out.len(),
         "version": VERSION,
@@ -518,6 +632,326 @@ async fn audit_logs(
     Json(json!({ "logs": list })).into_response()
 }
 
+// ---- 客户端 HTTP API (RustDesk client -> API server) ----
+
+async fn login_options() -> impl IntoResponse {
+    Json(json!([]))
+}
+
+async fn current_user(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    match token_user(&st, &headers).await {
+        Some((_, username, display_name, email, note, is_admin, status)) => {
+            Json(user_payload(&username, &display_name, &email, &note, is_admin != 0, status))
+                .into_response()
+        }
+        None => unauthorized().into_response(),
+    }
+}
+
+async fn logout(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Some(token) = bearer(&headers) {
+        let _ = st.pm.db.delete_api_token(&token).await;
+        if let Ok(mut tokens) = st.tokens.lock() {
+            tokens.remove(&token);
+        }
+    }
+    StatusCode::OK.into_response()
+}
+
+async fn heartbeat(Json(_body): Json<Value>) -> impl IntoResponse {
+    Json(json!({}))
+}
+
+async fn sysinfo(
+    Extension(st): Extension<Arc<WebState>>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        return (StatusCode::BAD_REQUEST, "missing device id").into_response();
+    }
+    let s = |k: &str| body.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let hostname = s("hostname");
+    let os = s("os");
+    let username = s("username");
+    let version = s("version");
+    let _ = st
+        .pm
+        .db
+        .set_device_info(&id, &hostname, &os, &username, &version)
+        .await;
+    let mut res = "SYSINFO_UPDATED".into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    res
+}
+
+async fn sysinfo_ver() -> impl IntoResponse {
+    let mut res = "".into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    res
+}
+
+async fn ab_get(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some((guid, ..)) = token_user(&st, &headers).await else {
+        return unauthorized().into_response();
+    };
+    let (data, updated_at) = st
+        .pm
+        .db
+        .get_address_book(&guid)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    Json(json!({ "data": data, "updated_at": updated_at, "licensed_devices": 0 })).into_response()
+}
+
+#[derive(Deserialize)]
+struct AbReq {
+    data: String,
+}
+
+async fn ab_post(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(req): Json<AbReq>,
+) -> impl IntoResponse {
+    let Some((guid, ..)) = token_user(&st, &headers).await else {
+        return unauthorized().into_response();
+    };
+    if serde_json::from_str::<Value>(&req.data).is_err() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "通讯录不是合法 JSON" })))
+            .into_response();
+    }
+    let _ = st.pm.db.set_address_book(&guid, &req.data).await;
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn device_groups_accessible(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) && token_user(&st, &headers).await.is_none() {
+        return unauthorized().into_response();
+    }
+    let list: Vec<Value> = st
+        .pm
+        .db
+        .list_groups()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, name, ..)| json!({ "name": name }))
+        .collect();
+    let total = list.len();
+    Json(json!({ "data": list, "total": total })).into_response()
+}
+
+// ---- 管理台：用户管理 ----
+
+async fn users(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let console = is_authed(&st, &headers);
+    if !console && token_user(&st, &headers).await.is_none() {
+        return unauthorized().into_response();
+    }
+    let list = st.pm.db.list_users().await.unwrap_or_default();
+    let console_list: Vec<Value> = list
+        .iter()
+        .map(|(guid, un, dn, em, no, ia, stt, ca)| {
+            json!({
+                "guid": hex(guid), "username": un, "display_name": dn, "email": em,
+                "note": no, "is_admin": *ia != 0, "status": *stt, "created_at": ca
+            })
+        })
+        .collect();
+    let client_data: Vec<Value> = list
+        .iter()
+        .map(|(_, un, dn, em, no, ia, stt, _)| {
+            user_payload(un, dn, em, no, *ia != 0, *stt)
+        })
+        .collect();
+    Json(json!({ "users": console_list, "data": client_data, "total": list.len() }))
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateUserReq {
+    username: String,
+    password: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    is_admin: bool,
+}
+
+async fn user_create(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateUserReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let username = req.username.trim().to_string();
+    if username.is_empty() || req.password.len() < 4 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "用户名不能为空，密码至少 4 位" })),
+        )
+            .into_response();
+    }
+    let hash = match bcrypt::hash(&req.password, bcrypt::DEFAULT_COST) {
+        Ok(h) => h,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+    match st
+        .pm
+        .db
+        .create_user(&username, &hash, &req.display_name, &req.email, &req.note, req.is_admin)
+        .await
+    {
+        Ok(guid) => {
+            audit(&st, "user.create", &username).await;
+            Json(json!({ "ok": true, "guid": hex(&guid) })).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PasswordReq {
+    password: String,
+}
+
+async fn user_password(
+    Extension(st): Extension<Arc<WebState>>,
+    Path(guid): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<PasswordReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let Some(g) = unhex(&guid) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "guid 不合法" }))).into_response();
+    };
+    if req.password.len() < 4 {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "密码至少 4 位" }))).into_response();
+    }
+    let hash = match bcrypt::hash(&req.password, bcrypt::DEFAULT_COST) {
+        Ok(h) => h,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+    match st.pm.db.update_user_password(&g, &hash).await {
+        Ok(_) => {
+            audit(&st, "user.password", &guid).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct StatusReq {
+    status: i64,
+}
+
+async fn user_status(
+    Extension(st): Extension<Arc<WebState>>,
+    Path(guid): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<StatusReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let Some(g) = unhex(&guid) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "guid 不合法" }))).into_response();
+    };
+    match st.pm.db.set_user_status(&g, req.status).await {
+        Ok(_) => {
+            audit(&st, "user.status", &format!("{} -> {}", guid, req.status)).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn user_delete(
+    Extension(st): Extension<Arc<WebState>>,
+    Path(guid): Path<String>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let Some(g) = unhex(&guid) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "guid 不合法" }))).into_response();
+    };
+    match st.pm.db.delete_user(&g).await {
+        Ok(_) => {
+            audit(&st, "user.delete", &guid).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 pub async fn start(pm: PeerMap, port: u16, web_dir: String, password: String) -> ResultType<()> {
     let state = Arc::new(WebState {
         pm,
@@ -528,6 +962,15 @@ pub async fn start(pm: PeerMap, port: u16, web_dir: String, password: String) ->
     });
     let app = Router::new()
         .route("/api/login", post(login))
+        .route("/api/login-options", get(login_options))
+        .route("/api/currentUser", post(current_user))
+        .route("/api/logout", post(logout))
+        .route("/api/heartbeat", post(heartbeat))
+        .route("/api/sysinfo", post(sysinfo))
+        .route("/api/sysinfo_ver", post(sysinfo_ver))
+        .route("/api/ab", get(ab_get).post(ab_post))
+        .route("/api/ab/get", post(ab_get))
+        .route("/api/device-group/accessible", get(device_groups_accessible))
         .route("/api/peers", get(peers))
         .route("/api/peers/:id/note", post(set_note))
         .route("/api/peers/:id/delete", post(delete_peer))
@@ -538,6 +981,10 @@ pub async fn start(pm: PeerMap, port: u16, web_dir: String, password: String) ->
         .route("/api/batch", post(batch))
         .route("/api/conn-logs", get(conn_logs))
         .route("/api/audit-logs", get(audit_logs))
+        .route("/api/users", get(users).post(user_create))
+        .route("/api/users/:guid/password", post(user_password))
+        .route("/api/users/:guid/status", post(user_status))
+        .route("/api/users/:guid/delete", post(user_delete))
         .fallback(static_files.into_service())
         .layer(Extension(state));
     let addr = SocketAddr::from(([0, 0, 0, 0], port));

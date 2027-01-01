@@ -168,6 +168,8 @@ const columns = computed(() => [
     },
   },
   { title: 'IP', key: 'ip', width: 140, render: (row) => row.ip || '—' },
+  { title: '主机名', key: 'hostname', width: 130, render: (row) => row.hostname || '—' },
+  { title: '系统', key: 'os', width: 110, render: (row) => row.os || '—' },
   {
     title: '最近上报',
     key: 'last_seen_secs',
@@ -363,6 +365,10 @@ onUnmounted(() => {
             {{ detailRow.online ? '在线' : '离线' }}
           </n-descriptions-item>
           <n-descriptions-item label="IP">{{ detailRow.ip || '—' }}</n-descriptions-item>
+          <n-descriptions-item label="主机名">{{ detailRow.hostname || '—' }}</n-descriptions-item>
+          <n-descriptions-item label="系统">{{ detailRow.os || '—' }}</n-descriptions-item>
+          <n-descriptions-item label="登录用户">{{ detailRow.username || '—' }}</n-descriptions-item>
+          <n-descriptions-item label="客户端版本">{{ detailRow.version || '—' }}</n-descriptions-item>
           <n-descriptions-item label="连接地址">{{ detailRow.addr || '—' }}</n-descriptions-item>
           <n-descriptions-item label="最近上报">
             {{ detailRow.last_seen_secs == null ? '—' : detailRow.last_seen_secs + ' 秒前' }}

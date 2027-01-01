@@ -120,11 +120,270 @@ impl Database {
                 ts datetime not null default(current_timestamp),
                 action text not null,
                 detail text not null
+            );
+            create table if not exists app_user (
+                guid blob primary key not null,
+                username varchar(100) not null unique,
+                password_hash varchar(200) not null,
+                display_name varchar(200) not null default(''),
+                email varchar(200) not null default(''),
+                note varchar(300) not null default(''),
+                is_admin tinyint not null default(0),
+                status tinyint not null default(1),
+                created_at datetime not null default(current_timestamp)
+            );
+            create table if not exists api_token (
+                token varchar(100) primary key not null,
+                user_guid blob not null,
+                created_at datetime not null default(current_timestamp)
+            );
+            create table if not exists address_book (
+                user_guid blob primary key not null,
+                data text not null,
+                updated_at datetime not null default(current_timestamp)
+            );
+            create table if not exists device_info (
+                peer_id varchar(100) primary key not null,
+                hostname varchar(200) not null default(''),
+                os varchar(200) not null default(''),
+                username varchar(200) not null default(''),
+                version varchar(100) not null default(''),
+                updated_at datetime not null default(current_timestamp)
             );",
         )
         .execute(self.pool.get().await?.deref_mut())
         .await?;
         Ok(())
+    }
+
+    // ---- 用户 / 客户端 API / 通讯录 / sysinfo ----
+
+    // (guid, username, display_name, email, note, is_admin, status, created_at)
+    pub async fn list_users(
+        &self,
+    ) -> ResultType<Vec<(Vec<u8>, String, String, String, String, i64, i64, String)>> {
+        let rows = sqlx::query(
+            "select guid, username, display_name, email, note, is_admin, status,
+                    cast(created_at as text) as created_at
+             from app_user order by created_at",
+        )
+        .fetch_all(self.pool.get().await?.deref_mut())
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push((
+                r.try_get::<Vec<u8>, _>("guid")?,
+                r.try_get::<String, _>("username")?,
+                r.try_get::<String, _>("display_name")?,
+                r.try_get::<String, _>("email")?,
+                r.try_get::<String, _>("note")?,
+                r.try_get::<i64, _>("is_admin")?,
+                r.try_get::<i64, _>("status")?,
+                r.try_get::<String, _>("created_at")?,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub async fn get_user_by_username(
+        &self,
+        username: &str,
+    ) -> ResultType<Option<(Vec<u8>, String, String, String, String, String, i64, i64)>> {
+        let rows = sqlx::query(
+            "select guid, username, password_hash, display_name, email, note, is_admin, status
+             from app_user where username = ?",
+        )
+        .bind(username)
+        .fetch_all(self.pool.get().await?.deref_mut())
+        .await?;
+        if let Some(r) = rows.first() {
+            return Ok(Some((
+                r.try_get::<Vec<u8>, _>("guid")?,
+                r.try_get::<String, _>("username")?,
+                r.try_get::<String, _>("password_hash")?,
+                r.try_get::<String, _>("display_name")?,
+                r.try_get::<String, _>("email")?,
+                r.try_get::<String, _>("note")?,
+                r.try_get::<i64, _>("is_admin")?,
+                r.try_get::<i64, _>("status")?,
+            )));
+        }
+        Ok(None)
+    }
+
+    pub async fn create_user(
+        &self,
+        username: &str,
+        password_hash: &str,
+        display_name: &str,
+        email: &str,
+        note: &str,
+        is_admin: bool,
+    ) -> ResultType<Vec<u8>> {
+        let guid = uuid::Uuid::new_v4().as_bytes().to_vec();
+        sqlx::query(
+            "insert into app_user(guid, username, password_hash, display_name, email, note, is_admin)
+             values(?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&guid)
+        .bind(username)
+        .bind(password_hash)
+        .bind(display_name)
+        .bind(email)
+        .bind(note)
+        .bind(if is_admin { 1 } else { 0 })
+        .execute(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(guid)
+    }
+
+    pub async fn update_user_password(&self, guid: &[u8], password_hash: &str) -> ResultType<()> {
+        sqlx::query("update app_user set password_hash = ? where guid = ?")
+            .bind(password_hash)
+            .bind(guid)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_user_status(&self, guid: &[u8], status: i64) -> ResultType<()> {
+        sqlx::query("update app_user set status = ? where guid = ?")
+            .bind(status)
+            .bind(guid)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_user(&self, guid: &[u8]) -> ResultType<()> {
+        sqlx::query("delete from api_token where user_guid = ?")
+            .bind(guid)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        sqlx::query("delete from address_book where user_guid = ?")
+            .bind(guid)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        sqlx::query("delete from app_user where guid = ?")
+            .bind(guid)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn add_api_token(&self, token: &str, user_guid: &[u8]) -> ResultType<()> {
+        sqlx::query("insert into api_token(token, user_guid) values(?, ?)")
+            .bind(token)
+            .bind(user_guid)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(())
+    }
+
+    // (guid, username, display_name, email, note, is_admin, status)
+    pub async fn get_user_by_token(
+        &self,
+        token: &str,
+    ) -> ResultType<Option<(Vec<u8>, String, String, String, String, i64, i64)>> {
+        let rows = sqlx::query(
+            "select u.guid, u.username, u.display_name, u.email, u.note, u.is_admin, u.status
+             from api_token t join app_user u on u.guid = t.user_guid
+             where t.token = ?",
+        )
+        .bind(token)
+        .fetch_all(self.pool.get().await?.deref_mut())
+        .await?;
+        if let Some(r) = rows.first() {
+            return Ok(Some((
+                r.try_get::<Vec<u8>, _>("guid")?,
+                r.try_get::<String, _>("username")?,
+                r.try_get::<String, _>("display_name")?,
+                r.try_get::<String, _>("email")?,
+                r.try_get::<String, _>("note")?,
+                r.try_get::<i64, _>("is_admin")?,
+                r.try_get::<i64, _>("status")?,
+            )));
+        }
+        Ok(None)
+    }
+
+    pub async fn delete_api_token(&self, token: &str) -> ResultType<()> {
+        sqlx::query("delete from api_token where token = ?")
+            .bind(token)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(())
+    }
+
+    // (data, updated_at)
+    pub async fn get_address_book(&self, user_guid: &[u8]) -> ResultType<Option<(String, String)>> {
+        let rows = sqlx::query(
+            "select data, cast(updated_at as text) as updated_at from address_book where user_guid = ?",
+        )
+        .bind(user_guid)
+        .fetch_all(self.pool.get().await?.deref_mut())
+        .await?;
+        if let Some(r) = rows.first() {
+            return Ok(Some((
+                r.try_get::<String, _>("data")?,
+                r.try_get::<String, _>("updated_at")?,
+            )));
+        }
+        Ok(None)
+    }
+
+    pub async fn set_address_book(&self, user_guid: &[u8], data: &str) -> ResultType<()> {
+        sqlx::query(
+            "insert into address_book(user_guid, data, updated_at) values(?, ?, current_timestamp)
+             on conflict(user_guid) do update set data = excluded.data, updated_at = current_timestamp",
+        )
+        .bind(user_guid)
+        .bind(data)
+        .execute(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_device_info(
+        &self,
+        peer_id: &str,
+        hostname: &str,
+        os: &str,
+        username: &str,
+        version: &str,
+    ) -> ResultType<()> {
+        sqlx::query(
+            "insert into device_info(peer_id, hostname, os, username, version, updated_at)
+             values(?, ?, ?, ?, ?, current_timestamp)
+             on conflict(peer_id) do update set hostname = excluded.hostname, os = excluded.os,
+                 username = excluded.username, version = excluded.version, updated_at = current_timestamp",
+        )
+        .bind(peer_id)
+        .bind(hostname)
+        .bind(os)
+        .bind(username)
+        .bind(version)
+        .execute(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(())
+    }
+
+    // (peer_id, hostname, os, username, version)
+    pub async fn list_device_info(&self) -> ResultType<Vec<(String, String, String, String, String)>> {
+        let rows = sqlx::query("select peer_id, hostname, os, username, version from device_info")
+            .fetch_all(self.pool.get().await?.deref_mut())
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push((
+                r.try_get::<String, _>("peer_id")?,
+                r.try_get::<String, _>("hostname")?,
+                r.try_get::<String, _>("os")?,
+                r.try_get::<String, _>("username")?,
+                r.try_get::<String, _>("version")?,
+            ));
+        }
+        Ok(out)
     }
 
     // (guid, name, created_at, members)

@@ -4,6 +4,7 @@ import DevicesPane from './DevicesPane.vue'
 import GroupsPane from './GroupsPane.vue'
 import ConnLogsPane from './ConnLogsPane.vue'
 import AuditLogsPane from './AuditLogsPane.vue'
+import UsersPane from './UsersPane.vue'
 
 const emit = defineEmits(['logout'])
 const tab = ref('devices')
@@ -21,6 +22,9 @@ const tab = ref('devices')
       </n-tab-pane>
       <n-tab-pane name="groups" tab="设备分组">
         <groups-pane />
+      </n-tab-pane>
+      <n-tab-pane name="users" tab="用户">
+        <users-pane />
       </n-tab-pane>
       <n-tab-pane name="conn" tab="连接日志">
         <conn-logs-pane />

@@ -68,4 +68,18 @@ export const api = {
     }),
   connLogs: () => request('/api/conn-logs'),
   auditLogs: () => request('/api/audit-logs'),
+  users: () => request('/api/users'),
+  createUser: (payload) =>
+    request('/api/users', { method: 'POST', body: JSON.stringify(payload) }),
+  setUserPassword: (guid, password) =>
+    request(`/api/users/${guid}/password`, {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+  setUserStatus: (guid, status) =>
+    request(`/api/users/${guid}/status`, {
+      method: 'POST',
+      body: JSON.stringify({ status }),
+    }),
+  deleteUser: (guid) => request(`/api/users/${guid}/delete`, { method: 'POST' }),
 }
