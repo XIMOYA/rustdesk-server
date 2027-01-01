@@ -95,6 +95,42 @@ async fn login(
     if password != st.password {
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "密码不正确" }))).into_response();
     }
+    // 管理台 2FA
+    if st
+        .pm
+        .db
+        .get_setting("twofa_enabled")
+        .await
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1")
+    {
+        let otp = body.get("otp").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if otp.is_empty() {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "需要两步验证码", "need_2fa": true })),
+            )
+                .into_response();
+        }
+        let secret_hex = st
+            .pm
+            .db
+            .get_setting("twofa_secret")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let ok = unhex(&secret_hex).map(|s| totp_verify(&s, &otp)).unwrap_or(false);
+        if !ok {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "两步验证码不正确", "need_2fa": true })),
+            )
+                .into_response();
+        }
+    }
     let token = new_token();
     if let Ok(mut tokens) = st.tokens.lock() {
         tokens.insert(token.clone());
@@ -1329,6 +1365,363 @@ async fn settings_set(
     }
 }
 
+// ---- 2FA (TOTP) ----
+
+const B32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+fn base32_encode(data: &[u8]) -> String {
+    let mut out = String::new();
+    let mut buf: u32 = 0;
+    let mut bits = 0;
+    for &b in data {
+        buf = (buf << 8) | b as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(B32[((buf >> bits) & 0x1f) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(B32[((buf << (5 - bits)) & 0x1f) as usize] as char);
+    }
+    out
+}
+
+fn hotp(secret: &[u8], counter: u64) -> String {
+    use hmac::{Hmac, Mac};
+    let mut mac = match Hmac::<sha1::Sha1>::new_from_slice(secret) {
+        Ok(m) => m,
+        Err(_) => return String::new(),
+    };
+    mac.update(&counter.to_be_bytes());
+    let r = mac.finalize().into_bytes();
+    let off = (r[19] & 0x0f) as usize;
+    let bin = (((r[off] as u32) & 0x7f) << 24)
+        | ((r[off + 1] as u32) << 16)
+        | ((r[off + 2] as u32) << 8)
+        | (r[off + 3] as u32);
+    format!("{:06}", bin % 1_000_000)
+}
+
+fn totp_verify(secret: &[u8], code: &str) -> bool {
+    let code = code.trim();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let step = (now / 30) as i64;
+    for d in [-1i64, 0, 1] {
+        if hotp(secret, (step + d) as u64) == code {
+            return true;
+        }
+    }
+    false
+}
+
+async fn twofa_state(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let enabled = st
+        .pm
+        .db
+        .get_setting("twofa_enabled")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        == "1";
+    let pending = st
+        .pm
+        .db
+        .get_setting("twofa_pending")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let mut out = json!({ "enabled": enabled });
+    if !pending.is_empty() {
+        if let Some(sec) = unhex(&pending) {
+            let b32 = base32_encode(&sec);
+            out["secret"] = json!(b32);
+            out["otpauth"] = json!(format!(
+                "otpauth://totp/RustDesk%20Admin?secret={}&issuer=RustDesk",
+                b32
+            ));
+        }
+    }
+    Json(out).into_response()
+}
+
+async fn twofa_setup(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let enabled = st
+        .pm
+        .db
+        .get_setting("twofa_enabled")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        == "1";
+    if enabled {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "已启用，请先关闭" }))).into_response();
+    }
+    let sec = sodiumoxide::randombytes::randombytes(20);
+    let hexsec = hex(&sec);
+    if let Err(e) = st.pm.db.set_setting("twofa_pending", &hexsec).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))).into_response();
+    }
+    let b32 = base32_encode(&sec);
+    Json(json!({
+        "secret": b32,
+        "otpauth": format!("otpauth://totp/RustDesk%20Admin?secret={}&issuer=RustDesk", b32),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct OtpReq {
+    code: String,
+}
+
+async fn twofa_enable(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(req): Json<OtpReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let pending = st
+        .pm
+        .db
+        .get_setting("twofa_pending")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let Some(sec) = unhex(&pending) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "请先生成密钥（setup）" }))).into_response();
+    };
+    if !totp_verify(&sec, &req.code) {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "验证码不正确" }))).into_response();
+    }
+    let _ = st.pm.db.set_setting("twofa_secret", &pending).await;
+    let _ = st.pm.db.set_setting("twofa_enabled", "1").await;
+    let _ = st.pm.db.set_setting("twofa_pending", "").await;
+    audit(&st, "2fa.enable", "").await;
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn twofa_disable(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(req): Json<OtpReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let secret = st
+        .pm
+        .db
+        .get_setting("twofa_secret")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let ok = unhex(&secret).map(|s| totp_verify(&s, &req.code)).unwrap_or(false);
+    if !ok {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "验证码不正确" }))).into_response();
+    }
+    let _ = st.pm.db.set_setting("twofa_enabled", "0").await;
+    let _ = st.pm.db.set_setting("twofa_secret", "").await;
+    audit(&st, "2fa.disable", "").await;
+    Json(json!({ "ok": true })).into_response()
+}
+
+// ---- SMTP 设置 / 测试发信（明文 SMTP + AUTH LOGIN） ----
+
+async fn smtp_state(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let host = st.pm.db.get_setting("smtp_host").await.ok().flatten().unwrap_or_default();
+    let port = st.pm.db.get_setting("smtp_port").await.ok().flatten().unwrap_or_default();
+    let user = st.pm.db.get_setting("smtp_user").await.ok().flatten().unwrap_or_default();
+    let from = st.pm.db.get_setting("smtp_from").await.ok().flatten().unwrap_or_default();
+    let has_pass = !st.pm.db.get_setting("smtp_pass").await.ok().flatten().unwrap_or_default().is_empty();
+    Json(json!({ "host": host, "port": port, "user": user, "from": from, "has_pass": has_pass }))
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct SmtpReq {
+    host: String,
+    port: String,
+    user: String,
+    password: String,
+    from: String,
+}
+
+async fn smtp_set(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(req): Json<SmtpReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let _ = st.pm.db.set_setting("smtp_host", req.host.trim()).await;
+    let _ = st.pm.db.set_setting("smtp_port", req.port.trim()).await;
+    let _ = st.pm.db.set_setting("smtp_user", req.user.trim()).await;
+    let _ = st.pm.db.set_setting("smtp_from", req.from.trim()).await;
+    if !req.password.is_empty() {
+        let _ = st.pm.db.set_setting("smtp_pass", &req.password).await;
+    }
+    audit(&st, "smtp.set", &req.host).await;
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct SmtpTestReq {
+    to: String,
+}
+
+async fn smtp_test(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(req): Json<SmtpTestReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let host = st.pm.db.get_setting("smtp_host").await.ok().flatten().unwrap_or_default();
+    let port: u16 = st.pm.db.get_setting("smtp_port").await.ok().flatten().unwrap_or_default().parse().unwrap_or(25);
+    let user = st.pm.db.get_setting("smtp_user").await.ok().flatten().unwrap_or_default();
+    let pass = st.pm.db.get_setting("smtp_pass").await.ok().flatten().unwrap_or_default();
+    let from = st.pm.db.get_setting("smtp_from").await.ok().flatten().unwrap_or_default();
+    if host.is_empty() || from.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "请先填写 SMTP 主机和发件人" }))).into_response();
+    }
+    match smtp_send(&host, port, &user, &pass, &from, req.to.trim(), "RustDesk 管理台测试邮件", "这是一封来自 RustDesk 管理台的测试邮件。").await {
+        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn smtp_read_line(
+    r: &mut tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
+) -> Result<String, String> {
+    let mut acc = String::new();
+    loop {
+        let mut line = String::new();
+        let n = r.read_line(&mut line).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("smtp 连接被关闭".into());
+        }
+        acc.push_str(&line);
+        let b = line.as_bytes();
+        if b.len() < 4 {
+            return Err(format!("smtp 响应异常: {:?}", line.trim()));
+        }
+        if b[3] == b' ' {
+            return Ok(acc);
+        }
+    }
+}
+
+async fn smtp_send(
+    host: &str,
+    port: u16,
+    user: &str,
+    pass: &str,
+    from: &str,
+    to: &str,
+    subject: &str,
+    body: &str,
+) -> Result<(), String> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpStream;
+    let stream = TcpStream::connect((host, port))
+        .await
+        .map_err(|e| format!("连接 {}:{} 失败: {}", host, port, e))?;
+    let (rh, mut w) = stream.into_split();
+    let mut r = BufReader::new(rh);
+    let g = smtp_read_line(&mut r).await?;
+    if !g.starts_with("220") {
+        return Err(format!("握手失败: {}", g.trim()));
+    }
+    let send = |w: &mut tokio::net::tcp::OwnedWriteHalf, s: String| async move {
+        w.write_all(s.as_bytes()).await.map_err(|e| e.to_string())
+    };
+    send(&mut w, "EHLO rustdesk\r\n".into()).await?;
+    let e = smtp_read_line(&mut r).await?;
+    if !e.starts_with("250") {
+        return Err(format!("EHLO 失败: {}", e.trim()));
+    }
+    if !user.is_empty() {
+        send(&mut w, "AUTH LOGIN\r\n".into()).await?;
+        let a = smtp_read_line(&mut r).await?;
+        if !a.starts_with("334") {
+            return Err(format!("AUTH 失败: {}", a.trim()));
+        }
+        send(&mut w, format!("{}\r\n", base64::encode(user))).await?;
+        let a = smtp_read_line(&mut r).await?;
+        if !a.starts_with("334") {
+            return Err(format!("AUTH 失败: {}", a.trim()));
+        }
+        send(&mut w, format!("{}\r\n", base64::encode(pass))).await?;
+        let a = smtp_read_line(&mut r).await?;
+        if !a.starts_with("235") {
+            return Err(format!("AUTH 失败: {}", a.trim()));
+        }
+    }
+    send(&mut w, format!("MAIL FROM:<{}>\r\n", from)).await?;
+    let m = smtp_read_line(&mut r).await?;
+    if !m.starts_with("250") {
+        return Err(format!("MAIL FROM 失败: {}", m.trim()));
+    }
+    send(&mut w, format!("RCPT TO:<{}>\r\n", to)).await?;
+    let m = smtp_read_line(&mut r).await?;
+    if !m.starts_with("250") {
+        return Err(format!("RCPT TO 失败: {}", m.trim()));
+    }
+    send(&mut w, "DATA\r\n".into()).await?;
+    let m = smtp_read_line(&mut r).await?;
+    if !m.starts_with("354") {
+        return Err(format!("DATA 失败: {}", m.trim()));
+    }
+    let msg = format!(
+        "From: {}\r\nTo: {}\r\nSubject: =?UTF-8?B?{}?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n{}\r\n.\r\n",
+        from,
+        to,
+        base64::encode(subject),
+        body
+    );
+    send(&mut w, msg).await?;
+    let d = smtp_read_line(&mut r).await?;
+    if !d.starts_with("250") {
+        return Err(format!("发送失败: {}", d.trim()));
+    }
+    let _ = send(&mut w, "QUIT\r\n".into()).await;
+    Ok(())
+}
+
 pub async fn start(pm: PeerMap, port: u16, web_dir: String, password: String) -> ResultType<()> {
     let api_keys: HashSet<String> = pm
         .db
@@ -1380,6 +1773,12 @@ pub async fn start(pm: PeerMap, port: u16, web_dir: String, password: String) ->
         .route("/api/user-groups/:guid/members", post(user_group_members))
         .route("/api/user-groups/:guid/access", post(user_group_access))
         .route("/api/settings", get(settings_get).post(settings_set))
+        .route("/api/2fa", get(twofa_state))
+        .route("/api/2fa/setup", post(twofa_setup))
+        .route("/api/2fa/enable", post(twofa_enable))
+        .route("/api/2fa/disable", post(twofa_disable))
+        .route("/api/smtp", get(smtp_state).post(smtp_set))
+        .route("/api/smtp/test", post(smtp_test))
         .fallback(static_files.into_service())
         .layer(Extension(state));
     let addr = SocketAddr::from(([0, 0, 0, 0], port));

@@ -8,6 +8,8 @@ import UsersPane from './UsersPane.vue'
 import StrategyPane from './StrategyPane.vue'
 import ApiKeysPane from './ApiKeysPane.vue'
 import UserGroupsPane from './UserGroupsPane.vue'
+import SecurityPane from './SecurityPane.vue'
+import SmtpPane from './SmtpPane.vue'
 
 const emit = defineEmits(['logout'])
 const tab = ref('devices')
@@ -37,6 +39,12 @@ const tab = ref('devices')
       </n-tab-pane>
       <n-tab-pane name="apikeys" tab="API Key">
         <api-keys-pane />
+      </n-tab-pane>
+      <n-tab-pane name="security" tab="两步验证">
+        <security-pane />
+      </n-tab-pane>
+      <n-tab-pane name="smtp" tab="SMTP">
+        <smtp-pane />
       </n-tab-pane>
       <n-tab-pane name="conn" tab="连接日志">
         <conn-logs-pane />

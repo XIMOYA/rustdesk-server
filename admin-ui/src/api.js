@@ -27,6 +27,7 @@ async function request(path, options = {}) {
     setToken('')
     const err = new Error((data && data.error) || '未登录或登录已过期')
     err.unauthorized = true
+    err.data = data
     throw err
   }
   if (!res.ok) {
@@ -36,8 +37,11 @@ async function request(path, options = {}) {
 }
 
 export const api = {
-  login: (password) =>
-    request('/api/login', { method: 'POST', body: JSON.stringify({ password }) }),
+  login: (password, otp) =>
+    request('/api/login', {
+      method: 'POST',
+      body: JSON.stringify(otp ? { password, otp } : { password }),
+    }),
   peers: () => request('/api/peers'),
   setNote: (id, note) =>
     request(`/api/peers/${encodeURIComponent(id)}/note`, {
@@ -115,4 +119,13 @@ export const api = {
     }),
   settings: () => request('/api/settings'),
   setSettings: (s) => request('/api/settings', { method: 'POST', body: JSON.stringify(s) }),
+  twofa: () => request('/api/2fa'),
+  twofaSetup: () => request('/api/2fa/setup', { method: 'POST' }),
+  twofaEnable: (code) =>
+    request('/api/2fa/enable', { method: 'POST', body: JSON.stringify({ code }) }),
+  twofaDisable: (code) =>
+    request('/api/2fa/disable', { method: 'POST', body: JSON.stringify({ code }) }),
+  smtp: () => request('/api/smtp'),
+  setSmtp: (v) => request('/api/smtp', { method: 'POST', body: JSON.stringify(v) }),
+  testSmtp: (to) => request('/api/smtp/test', { method: 'POST', body: JSON.stringify({ to }) }),
 }
