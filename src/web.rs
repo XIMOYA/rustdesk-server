@@ -3,13 +3,14 @@
 // 启动方式：hbbs --web-port=21114 --web-dir=./admin（密码走环境变量 WEB_ADMIN_PASSWORD）
 use crate::peer::PeerMap;
 use axum::{
-    extract::Path,
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    body::Body,
+    extract::{OriginalUri, Path},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Extension, Json, Router,
 };
-use hbb_common::{log, ResultType};
+use hbb_common::{log, tokio, ResultType};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -19,7 +20,6 @@ use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
-use tower_http::services::ServeDir;
 
 // 和 rendezvous_server.rs 里的 REG_TIMEOUT 保持一致
 const ONLINE_WINDOW_MS: i64 = 30_000;
@@ -193,6 +193,53 @@ async fn delete_peer(
     Json(json!({ "ok": true })).into_response()
 }
 
+// 静态资源（admin-ui 的 dist），axum 0.5 的 fallback 要求 Error=Infallible，
+// ServeDir 的 io::Error 塞不进去，这里手写一个小的静态文件处理器
+fn mime_of(path: &std::path::Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn static_files(
+    Extension(st): Extension<Arc<WebState>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    let rel = uri.path().trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    // 防目录穿越
+    if rel.split('/').any(|p| p == ".." || p == ".") {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let mut file = st.web_dir.join(rel);
+    if tokio::fs::metadata(&file)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        file = file.join("index.html");
+    }
+    match tokio::fs::read(&file).await {
+        Ok(bytes) => {
+            let mut res = Response::new(Body::from(bytes));
+            res.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime_of(&file)));
+            res
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
 pub async fn start(pm: PeerMap, port: u16, web_dir: String, password: String) -> ResultType<()> {
     let state = Arc::new(WebState {
         pm,
@@ -206,7 +253,7 @@ pub async fn start(pm: PeerMap, port: u16, web_dir: String, password: String) ->
         .route("/api/peers", get(peers))
         .route("/api/peers/:id/note", post(set_note))
         .route("/api/peers/:id/delete", post(delete_peer))
-        .fallback_service(ServeDir::new(&state.web_dir))
+        .fallback(static_files)
         .layer(Extension(state));
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     log::info!("admin web: http://{} (dir: {})", addr, web_dir);
