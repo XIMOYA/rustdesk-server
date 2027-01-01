@@ -29,6 +29,7 @@ pub struct WebState {
     pm: PeerMap,
     password: String,
     tokens: Mutex<HashSet<String>>,
+    api_keys: Mutex<HashSet<String>>,
     started: Instant,
     web_dir: PathBuf,
 }
@@ -46,7 +47,15 @@ fn is_authed(st: &WebState, headers: &HeaderMap) -> bool {
         None => return false,
     };
     match v.strip_prefix("Bearer ") {
-        Some(token) => st.tokens.lock().map(|s| s.contains(token)).unwrap_or(false),
+        Some(token) => {
+            if st.tokens.lock().map(|s| s.contains(token)).unwrap_or(false) {
+                return true;
+            }
+            st.api_keys
+                .lock()
+                .map(|s| s.contains(token))
+                .unwrap_or(false)
+        }
         None => false,
     }
 }
@@ -664,8 +673,25 @@ async fn logout(
     StatusCode::OK.into_response()
 }
 
-async fn heartbeat(Json(_body): Json<Value>) -> impl IntoResponse {
-    Json(json!({}))
+async fn heartbeat(
+    Extension(st): Extension<Arc<WebState>>,
+    Json(body): Json<Value>,
+) -> impl IntoResponse {
+    let client_ts = body
+        .get("modified_at")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if let Ok(Some((opts, ts))) = st.pm.db.get_strategy().await {
+        if ts != client_ts {
+            let parsed: Value = serde_json::from_str(&opts).unwrap_or_else(|_| json!({}));
+            return Json(json!({
+                "strategy": { "config_options": parsed, "extra": {} },
+                "modified_at": ts,
+            }))
+            .into_response();
+        }
+    }
+    Json(json!({})).into_response()
 }
 
 async fn sysinfo(
@@ -686,11 +712,23 @@ async fn sysinfo(
     let os = s("os");
     let username = s("username");
     let version = s("version");
-    let _ = st
+    log::info!(
+        "sysinfo: id={} hostname={:?} os={:?} username={:?} version={:?}",
+        id,
+        hostname,
+        os,
+        username,
+        version
+    );
+    if let Err(err) = st
         .pm
         .db
         .set_device_info(&id, &hostname, &os, &username, &version)
-        .await;
+        .await
+    {
+        log::warn!("sysinfo: save failed for {}: {}", id, err);
+        return (StatusCode::INTERNAL_SERVER_ERROR, "save failed").into_response();
+    }
     let mut res = "SYSINFO_UPDATED".into_response();
     res.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -952,11 +990,155 @@ async fn user_delete(
     }
 }
 
+// ---- 策略（Strategy）与 API Key ----
+
+async fn strategy_get(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    match st.pm.db.get_strategy().await.ok().flatten() {
+        Some((opts, ts)) => {
+            let v: Value = serde_json::from_str(&opts).unwrap_or_else(|_| json!({}));
+            Json(json!({ "config_options": v, "updated_at": ts })).into_response()
+        }
+        None => Json(json!({ "config_options": {}, "updated_at": 0 })).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct StrategyReq {
+    config_options: Value,
+}
+
+async fn strategy_set(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(req): Json<StrategyReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    if !req.config_options.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "config_options 必须是 JSON 对象" })),
+        )
+            .into_response();
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let opts = req.config_options.to_string();
+    match st.pm.db.set_strategy(&opts, ts).await {
+        Ok(_) => {
+            audit(&st, "strategy.set", &opts).await;
+            Json(json!({ "ok": true, "updated_at": ts })).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_keys_list(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let keys: Vec<Value> = st
+        .pm
+        .db
+        .list_api_keys()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(key, note, created_at)| json!({ "key": key, "note": note, "created_at": created_at }))
+        .collect();
+    Json(json!({ "keys": keys })).into_response()
+}
+
+#[derive(Deserialize)]
+struct ApiKeyReq {
+    #[serde(default)]
+    note: String,
+}
+
+async fn api_key_create(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(req): Json<ApiKeyReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let key = new_token();
+    match st.pm.db.add_api_key(&key, &req.note).await {
+        Ok(_) => {
+            if let Ok(mut s) = st.api_keys.lock() {
+                s.insert(key.clone());
+            }
+            audit(&st, "apikey.create", &req.note).await;
+            Json(json!({ "ok": true, "key": key })).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ApiKeyDelReq {
+    key: String,
+}
+
+async fn api_key_delete(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(req): Json<ApiKeyDelReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    match st.pm.db.delete_api_key(&req.key).await {
+        Ok(_) => {
+            if let Ok(mut s) = st.api_keys.lock() {
+                s.remove(&req.key);
+            }
+            audit(&st, "apikey.delete", &req.key).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 pub async fn start(pm: PeerMap, port: u16, web_dir: String, password: String) -> ResultType<()> {
+    let api_keys: HashSet<String> = pm
+        .db
+        .list_api_keys()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(k, _, _)| k)
+        .collect();
     let state = Arc::new(WebState {
         pm,
         password,
         tokens: Mutex::new(HashSet::new()),
+        api_keys: Mutex::new(api_keys),
         started: Instant::now(),
         web_dir: PathBuf::from(&web_dir),
     });
@@ -985,6 +1167,9 @@ pub async fn start(pm: PeerMap, port: u16, web_dir: String, password: String) ->
         .route("/api/users/:guid/password", post(user_password))
         .route("/api/users/:guid/status", post(user_status))
         .route("/api/users/:guid/delete", post(user_delete))
+        .route("/api/strategy", get(strategy_get).post(strategy_set))
+        .route("/api/api-keys", get(api_keys_list).post(api_key_create))
+        .route("/api/api-keys/delete", post(api_key_delete))
         .fallback(static_files.into_service())
         .layer(Extension(state));
     let addr = SocketAddr::from(([0, 0, 0, 0], port));

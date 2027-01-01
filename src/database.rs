@@ -149,11 +149,92 @@ impl Database {
                 username varchar(200) not null default(''),
                 version varchar(100) not null default(''),
                 updated_at datetime not null default(current_timestamp)
+            );
+            create table if not exists strategy (
+                guid blob primary key not null,
+                config_options text not null default('{}'),
+                updated_at integer not null default(0)
+            );
+            create table if not exists api_key (
+                key text primary key not null,
+                note varchar(200) not null default(''),
+                created_at datetime not null default(current_timestamp)
             );",
         )
         .execute(self.pool.get().await?.deref_mut())
         .await?;
         Ok(())
+    }
+
+    // 全局策略: (config_options json, updated_at unix 秒)
+    pub async fn get_strategy(&self) -> ResultType<Option<(String, i64)>> {
+        let rows = sqlx::query(
+            "select config_options, updated_at from strategy order by updated_at desc limit 1",
+        )
+        .fetch_all(self.pool.get().await?.deref_mut())
+        .await?;
+        if let Some(r) = rows.first() {
+            return Ok(Some((
+                r.try_get::<String, _>("config_options")?,
+                r.try_get::<i64, _>("updated_at")?,
+            )));
+        }
+        Ok(None)
+    }
+
+    pub async fn set_strategy(&self, config_options: &str, updated_at: i64) -> ResultType<()> {
+        sqlx::query("delete from strategy")
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        let guid = uuid::Uuid::new_v4().as_bytes().to_vec();
+        sqlx::query("insert into strategy(guid, config_options, updated_at) values(?, ?, ?)")
+            .bind(&guid)
+            .bind(config_options)
+            .bind(updated_at)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(())
+    }
+
+    // (key, note, created_at)
+    pub async fn list_api_keys(&self) -> ResultType<Vec<(String, String, String)>> {
+        let rows = sqlx::query("select key, note, cast(created_at as text) as created_at from api_key order by created_at desc")
+            .fetch_all(self.pool.get().await?.deref_mut())
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push((
+                r.try_get::<String, _>("key")?,
+                r.try_get::<String, _>("note")?,
+                r.try_get::<String, _>("created_at")?,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub async fn add_api_key(&self, key: &str, note: &str) -> ResultType<()> {
+        sqlx::query("insert into api_key(key, note) values(?, ?)")
+            .bind(key)
+            .bind(note)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_api_key(&self, key: &str) -> ResultType<()> {
+        sqlx::query("delete from api_key where key = ?")
+            .bind(key)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn is_api_key_valid(&self, key: &str) -> ResultType<bool> {
+        let rows = sqlx::query("select 1 as x from api_key where key = ?")
+            .bind(key)
+            .fetch_all(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(!rows.is_empty())
     }
 
     // ---- 用户 / 客户端 API / 通讯录 / sysinfo ----

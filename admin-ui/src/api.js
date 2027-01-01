@@ -82,4 +82,15 @@ export const api = {
       body: JSON.stringify({ status }),
     }),
   deleteUser: (guid) => request(`/api/users/${guid}/delete`, { method: 'POST' }),
+  strategy: () => request('/api/strategy'),
+  setStrategy: (config_options) =>
+    request('/api/strategy', {
+      method: 'POST',
+      body: JSON.stringify({ config_options }),
+    }),
+  apiKeys: () => request('/api/api-keys'),
+  createApiKey: (note) =>
+    request('/api/api-keys', { method: 'POST', body: JSON.stringify({ note }) }),
+  deleteApiKey: (key) =>
+    request('/api/api-keys/delete', { method: 'POST', body: JSON.stringify({ key }) }),
 }
