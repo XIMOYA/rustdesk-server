@@ -3,7 +3,6 @@
 // 启动方式：hbbs --web-port=21114 --web-dir=./admin（密码走环境变量 WEB_ADMIN_PASSWORD）
 use crate::peer::PeerMap;
 use axum::{
-    body::Body,
     extract::{OriginalUri, Path},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -231,7 +230,7 @@ async fn static_files(
     }
     match tokio::fs::read(&file).await {
         Ok(bytes) => {
-            let mut res = Response::new(Body::from(bytes));
+            let mut res = bytes.into_response();
             res.headers_mut()
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime_of(&file)));
             res
