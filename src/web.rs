@@ -74,6 +74,7 @@ async fn login(
     if let Ok(mut tokens) = st.tokens.lock() {
         tokens.insert(token.clone());
     }
+    audit(&st, "login", "管理台登录").await;
     Json(json!({ "token": token })).into_response()
 }
 
@@ -101,6 +102,14 @@ async fn peers(Extension(st): Extension<Arc<WebState>>, headers: HeaderMap) -> i
     for (id, addr, ms, ip) in st.pm.list_in_memory().await {
         mem.insert(id, (ms, addr, ip));
     }
+    let mut groups: HashMap<Vec<u8>, String> = HashMap::new();
+    for (guid, name, _created_at, _members) in st.pm.db.list_groups().await.unwrap_or_default() {
+        groups.insert(guid, name);
+    }
+    let mut peer_groups: HashMap<String, Vec<u8>> = HashMap::new();
+    for (peer_id, guid) in st.pm.db.list_peer_groups().await.unwrap_or_default() {
+        peer_groups.insert(peer_id, guid);
+    }
     let mut out = Vec::new();
     for (id, note, created_at, info) in st.pm.db.list_peers().await.unwrap_or_default() {
         let (online, last_seen_secs, addr, ip) = match mem.get(&id) {
@@ -112,6 +121,10 @@ async fn peers(Extension(st): Extension<Arc<WebState>>, headers: HeaderMap) -> i
             ),
             None => (false, None, None, info_ip(&info)),
         };
+        let (group_guid, group) = match peer_groups.get(&id) {
+            Some(g) => (hex(g), groups.get(g).cloned().unwrap_or_default()),
+            None => (String::new(), String::new()),
+        };
         out.push(json!({
             "id": id,
             "note": note.unwrap_or_default(),
@@ -120,6 +133,8 @@ async fn peers(Extension(st): Extension<Arc<WebState>>, headers: HeaderMap) -> i
             "addr": addr,
             "ip": ip,
             "created_at": created_at,
+            "group_guid": group_guid,
+            "group": group,
         }));
     }
     // 在线的排前面
@@ -240,6 +255,269 @@ async fn static_files(
     }
 }
 
+// ---- 管理台扩展：设备分组 / 批量操作 / 连接日志 / 审计日志 ----
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{:02x}", x)).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = (bytes[i] as char).to_digit(16)?;
+        let lo = (bytes[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    Some(out)
+}
+
+async fn audit(st: &WebState, action: &str, detail: &str) {
+    if let Err(err) = st.pm.db.add_audit_log(action, detail).await {
+        log::warn!("audit log failed: {}", err);
+    }
+}
+
+async fn groups(Extension(st): Extension<Arc<WebState>>, headers: HeaderMap) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let list: Vec<Value> = st
+        .pm
+        .db
+        .list_groups()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(guid, name, created_at, members)| {
+            json!({ "guid": hex(&guid), "name": name, "created_at": created_at, "members": members })
+        })
+        .collect();
+    Json(json!({ "groups": list })).into_response()
+}
+
+#[derive(Deserialize)]
+struct NameReq {
+    name: String,
+}
+
+async fn group_create(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(req): Json<NameReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "名称不能为空" }))).into_response();
+    }
+    match st.pm.db.add_group(&name).await {
+        Ok(guid) => {
+            audit(&st, "group.create", &name).await;
+            Json(json!({ "ok": true, "guid": hex(&guid) })).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn group_rename(
+    Extension(st): Extension<Arc<WebState>>,
+    Path(guid): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<NameReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let name = req.name.trim().to_string();
+    let Some(g) = unhex(&guid) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "guid 不合法" }))).into_response();
+    };
+    match st.pm.db.rename_group(&g, &name).await {
+        Ok(_) => {
+            audit(&st, "group.rename", &format!("{} -> {}", guid, name)).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn group_delete(
+    Extension(st): Extension<Arc<WebState>>,
+    Path(guid): Path<String>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let Some(g) = unhex(&guid) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "guid 不合法" }))).into_response();
+    };
+    match st.pm.db.delete_group(&g).await {
+        Ok(_) => {
+            audit(&st, "group.delete", &guid).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct GroupReq {
+    group: String,
+}
+
+async fn peer_set_group(
+    Extension(st): Extension<Arc<WebState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<GroupReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let g = if req.group.trim().is_empty() {
+        None
+    } else {
+        match unhex(&req.group) {
+            Some(g) => Some(g),
+            None => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "guid 不合法" })))
+                    .into_response()
+            }
+        }
+    };
+    match st.pm.db.set_peer_group(&id, g.as_deref()).await {
+        Ok(_) => {
+            audit(&st, "peer.group", &format!("{} -> {}", id, req.group)).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct BatchReq {
+    action: String,
+    ids: Vec<String>,
+    #[serde(default)]
+    value: String,
+}
+
+async fn batch(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(req): Json<BatchReq>,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    if req.ids.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "没有选中设备" }))).into_response();
+    }
+    match req.action.as_str() {
+        "delete" => {
+            let mut n = 0;
+            for id in &req.ids {
+                if st.pm.db.delete_peer(id).await.is_ok() {
+                    st.pm.remove_in_memory(id).await;
+                    n += 1;
+                }
+            }
+            audit(&st, "peer.batch_delete", &format!("{} 台设备", n)).await;
+            Json(json!({ "ok": true, "count": n })).into_response()
+        }
+        "note" => {
+            let note = req.value.trim();
+            for id in &req.ids {
+                let _ = st.pm.db.set_peer_note(id, note).await;
+            }
+            audit(&st, "peer.batch_note", &format!("{} 台设备", req.ids.len())).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        "group" => {
+            let g = if req.value.trim().is_empty() {
+                None
+            } else {
+                unhex(&req.value)
+            };
+            for id in &req.ids {
+                let _ = st.pm.db.set_peer_group(id, g.as_deref()).await;
+            }
+            audit(&st, "peer.batch_group", &format!("{} 台设备", req.ids.len())).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        _ => (StatusCode::BAD_REQUEST, Json(json!({ "error": "unknown action" }))).into_response(),
+    }
+}
+
+async fn conn_logs(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let list: Vec<Value> = st
+        .pm
+        .db
+        .list_conn_logs(200)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, ts, from_ip, target_id, conn_type, result)| {
+            json!({ "id": id, "ts": ts, "from_ip": from_ip, "target_id": target_id,
+                    "conn_type": conn_type, "result": result })
+        })
+        .collect();
+    Json(json!({ "logs": list })).into_response()
+}
+
+async fn audit_logs(
+    Extension(st): Extension<Arc<WebState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_authed(&st, &headers) {
+        return unauthorized().into_response();
+    }
+    let list: Vec<Value> = st
+        .pm
+        .db
+        .list_audit_logs(200)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, ts, action, detail)| {
+            json!({ "id": id, "ts": ts, "action": action, "detail": detail })
+        })
+        .collect();
+    Json(json!({ "logs": list })).into_response()
+}
+
 pub async fn start(pm: PeerMap, port: u16, web_dir: String, password: String) -> ResultType<()> {
     let state = Arc::new(WebState {
         pm,
@@ -253,6 +531,13 @@ pub async fn start(pm: PeerMap, port: u16, web_dir: String, password: String) ->
         .route("/api/peers", get(peers))
         .route("/api/peers/:id/note", post(set_note))
         .route("/api/peers/:id/delete", post(delete_peer))
+        .route("/api/peers/:id/group", post(peer_set_group))
+        .route("/api/groups", get(groups).post(group_create))
+        .route("/api/groups/:guid/rename", post(group_rename))
+        .route("/api/groups/:guid/delete", post(group_delete))
+        .route("/api/batch", post(batch))
+        .route("/api/conn-logs", get(conn_logs))
+        .route("/api/audit-logs", get(audit_logs))
         .fallback(static_files.into_service())
         .layer(Extension(state));
     let addr = SocketAddr::from(([0, 0, 0, 0], port));

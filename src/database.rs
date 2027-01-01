@@ -91,7 +91,206 @@ impl Database {
         )
         .execute(self.pool.get().await?.deref_mut())
         .await?;
+        self.create_admin_tables().await?;
         Ok(())
+    }
+
+    // 管理台扩展的表：设备分组 / 连接日志 / 审计日志
+    async fn create_admin_tables(&self) -> ResultType<()> {
+        sqlx::query(
+            "create table if not exists device_group (
+                guid blob primary key not null,
+                name varchar(100) not null unique,
+                created_at datetime not null default(current_timestamp)
+            );
+            create table if not exists device_group_member (
+                peer_id varchar(100) primary key not null,
+                group_guid blob not null
+            );
+            create table if not exists connection_log (
+                id integer primary key autoincrement,
+                ts datetime not null default(current_timestamp),
+                from_ip text not null,
+                target_id text not null,
+                conn_type text not null default(''),
+                result text not null
+            );
+            create table if not exists audit_log (
+                id integer primary key autoincrement,
+                ts datetime not null default(current_timestamp),
+                action text not null,
+                detail text not null
+            );",
+        )
+        .execute(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(())
+    }
+
+    // (guid, name, created_at, members)
+    pub async fn list_groups(&self) -> ResultType<Vec<(Vec<u8>, String, String, i64)>> {
+        let rows = sqlx::query(
+            "select g.guid, g.name, cast(g.created_at as text) as created_at,
+                    (select count(*) from device_group_member m where m.group_guid = g.guid) as members
+             from device_group g order by g.name",
+        )
+        .fetch_all(self.pool.get().await?.deref_mut())
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push((
+                row.try_get::<Vec<u8>, _>("guid")?,
+                row.try_get::<String, _>("name")?,
+                row.try_get::<String, _>("created_at")?,
+                row.try_get::<i64, _>("members")?,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub async fn add_group(&self, name: &str) -> ResultType<Vec<u8>> {
+        let guid = uuid::Uuid::new_v4().as_bytes().to_vec();
+        sqlx::query("insert into device_group(guid, name) values(?, ?)")
+            .bind(&guid)
+            .bind(name)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(guid)
+    }
+
+    pub async fn rename_group(&self, guid: &[u8], name: &str) -> ResultType<()> {
+        sqlx::query("update device_group set name = ? where guid = ?")
+            .bind(name)
+            .bind(guid)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_group(&self, guid: &[u8]) -> ResultType<()> {
+        sqlx::query("delete from device_group_member where group_guid = ?")
+            .bind(guid)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        sqlx::query("delete from device_group where guid = ?")
+            .bind(guid)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_peer_group(&self, peer_id: &str, group_guid: Option<&[u8]>) -> ResultType<()> {
+        match group_guid {
+            Some(g) => {
+                sqlx::query(
+                    "insert into device_group_member(peer_id, group_guid) values(?, ?)
+                     on conflict(peer_id) do update set group_guid = excluded.group_guid",
+                )
+                .bind(peer_id)
+                .bind(g)
+                .execute(self.pool.get().await?.deref_mut())
+                .await?;
+            }
+            None => {
+                sqlx::query("delete from device_group_member where peer_id = ?")
+                    .bind(peer_id)
+                    .execute(self.pool.get().await?.deref_mut())
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    // (peer_id, group_guid)
+    pub async fn list_peer_groups(&self) -> ResultType<Vec<(String, Vec<u8>)>> {
+        let rows = sqlx::query("select peer_id, group_guid from device_group_member")
+            .fetch_all(self.pool.get().await?.deref_mut())
+            .await?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push((
+                r.try_get::<String, _>("peer_id")?,
+                r.try_get::<Vec<u8>, _>("group_guid")?,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub async fn add_conn_log(
+        &self,
+        from_ip: &str,
+        target_id: &str,
+        conn_type: &str,
+        result: &str,
+    ) -> ResultType<()> {
+        sqlx::query(
+            "insert into connection_log(from_ip, target_id, conn_type, result) values(?, ?, ?, ?)",
+        )
+        .bind(from_ip)
+        .bind(target_id)
+        .bind(conn_type)
+        .bind(result)
+        .execute(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(())
+    }
+
+    // (id, ts, from_ip, target_id, conn_type, result)
+    pub async fn list_conn_logs(
+        &self,
+        limit: i64,
+    ) -> ResultType<Vec<(i64, String, String, String, String, String)>> {
+        let rows = sqlx::query(
+            "select id, cast(ts as text) as ts, from_ip, target_id, conn_type, result
+             from connection_log order by id desc limit ?",
+        )
+        .bind(limit)
+        .fetch_all(self.pool.get().await?.deref_mut())
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push((
+                r.try_get::<i64, _>("id")?,
+                r.try_get::<String, _>("ts")?,
+                r.try_get::<String, _>("from_ip")?,
+                r.try_get::<String, _>("target_id")?,
+                r.try_get::<String, _>("conn_type")?,
+                r.try_get::<String, _>("result")?,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub async fn add_audit_log(&self, action: &str, detail: &str) -> ResultType<()> {
+        sqlx::query("insert into audit_log(action, detail) values(?, ?)")
+            .bind(action)
+            .bind(detail)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(())
+    }
+
+    // (id, ts, action, detail)
+    pub async fn list_audit_logs(
+        &self,
+        limit: i64,
+    ) -> ResultType<Vec<(i64, String, String, String)>> {
+        let rows = sqlx::query(
+            "select id, cast(ts as text) as ts, action, detail from audit_log order by id desc limit ?",
+        )
+        .bind(limit)
+        .fetch_all(self.pool.get().await?.deref_mut())
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push((
+                r.try_get::<i64, _>("id")?,
+                r.try_get::<String, _>("ts")?,
+                r.try_get::<String, _>("action")?,
+                r.try_get::<String, _>("detail")?,
+            ));
+        }
+        Ok(out)
     }
 
     pub async fn get_peer(&self, id: &str) -> ResultType<Option<Peer>> {

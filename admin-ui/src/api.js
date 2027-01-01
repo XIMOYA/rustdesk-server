@@ -46,4 +46,26 @@ export const api = {
     }),
   deletePeer: (id) =>
     request(`/api/peers/${encodeURIComponent(id)}/delete`, { method: 'POST' }),
+  setPeerGroup: (id, group) =>
+    request(`/api/peers/${encodeURIComponent(id)}/group`, {
+      method: 'POST',
+      body: JSON.stringify({ group }),
+    }),
+  groups: () => request('/api/groups'),
+  createGroup: (name) =>
+    request('/api/groups', { method: 'POST', body: JSON.stringify({ name }) }),
+  renameGroup: (guid, name) =>
+    request(`/api/groups/${guid}/rename`, {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+  deleteGroup: (guid) =>
+    request(`/api/groups/${guid}/delete`, { method: 'POST' }),
+  batch: (action, ids, value = '') =>
+    request('/api/batch', {
+      method: 'POST',
+      body: JSON.stringify({ action, ids, value }),
+    }),
+  connLogs: () => request('/api/conn-logs'),
+  auditLogs: () => request('/api/audit-logs'),
 }

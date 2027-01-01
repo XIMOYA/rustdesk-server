@@ -764,8 +764,16 @@ impl RendezvousServer {
         ws: bool,
     ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
         let mut ph = ph;
+        let conn_type = ph.conn_type.to_string();
+        let log_from_ip = try_into_v4(addr).ip().to_string();
         if !key.is_empty() && ph.licence_key != key {
             log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
+            allow_err!(
+                self.pm
+                    .db
+                    .add_conn_log(&log_from_ip, &ph.id, &conn_type, "auth_failed")
+                    .await
+            );
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
                 failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
@@ -785,6 +793,12 @@ impl RendezvousServer {
                 (r.last_reg_time.elapsed().as_millis() as i64, r.socket_addr)
             };
             if elapsed >= REG_TIMEOUT {
+                allow_err!(
+                    self.pm
+                        .db
+                        .add_conn_log(&log_from_ip, &id, &conn_type, "offline")
+                        .await
+                );
                 let mut msg_out = RendezvousMessage::new();
                 msg_out.set_punch_hole_response(PunchHoleResponse {
                     failure: punch_hole_response::Failure::OFFLINE.into(),
@@ -855,8 +869,20 @@ impl RendezvousServer {
                     ..Default::default()
                 });
             }
+            allow_err!(
+                self.pm
+                    .db
+                    .add_conn_log(&log_from_ip, &id, &conn_type, "ok")
+                    .await
+            );
             Ok((msg_out, Some(peer_addr)))
         } else {
+            allow_err!(
+                self.pm
+                    .db
+                    .add_conn_log(&log_from_ip, &id, &conn_type, "id_not_exist")
+                    .await
+            );
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
                 failure: punch_hole_response::Failure::ID_NOT_EXIST.into(),
