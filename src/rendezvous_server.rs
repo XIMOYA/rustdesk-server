@@ -764,7 +764,7 @@ impl RendezvousServer {
         ws: bool,
     ) -> ResultType<(RendezvousMessage, Option<SocketAddr>)> {
         let mut ph = ph;
-        let conn_type = ph.conn_type.to_string();
+        let conn_type = ph.conn_type.value().to_string();
         let log_from_ip = try_into_v4(addr).ip().to_string();
         if !key.is_empty() && ph.licence_key != key {
             log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
