@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use hbb_common::{log, ResultType};
 use sqlx::{
-    sqlite::SqliteConnectOptions, ConnectOptions, Connection, Error as SqlxError, SqliteConnection,
+    sqlite::SqliteConnectOptions, ConnectOptions, Connection, Error as SqlxError, Row,
+    SqliteConnection,
 };
 use std::{ops::DerefMut, str::FromStr};
 //use sqlx::postgres::PgPoolOptions;
@@ -140,6 +141,42 @@ impl Database {
         )
         .execute(self.pool.get().await?.deref_mut())
         .await?;
+        Ok(())
+    }
+    // 管理页用: (id, note, created_at, info)
+    pub async fn list_peers(&self) -> ResultType<Vec<(String, Option<String>, String, String)>> {
+        let rows = sqlx::query(
+            "select id, note, cast(created_at as text) as created_at, info from peer order by created_at desc",
+        )
+        .fetch_all(self.pool.get().await?.deref_mut())
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push((
+                row.try_get::<String, _>("id")?,
+                row.try_get::<Option<String>, _>("note")?,
+                row.try_get::<String, _>("created_at")?,
+                row.try_get::<String, _>("info")?,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub async fn set_peer_note(&self, id: &str, note: &str) -> ResultType<()> {
+        let note = if note.is_empty() { None } else { Some(note) };
+        sqlx::query("update peer set note = ? where id = ?")
+            .bind(note)
+            .bind(id)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_peer(&self, id: &str) -> ResultType<()> {
+        sqlx::query("delete from peer where id = ?")
+            .bind(id)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
         Ok(())
     }
 }

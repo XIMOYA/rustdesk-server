@@ -109,6 +109,16 @@ impl RendezvousServer {
         let ws_port = port + 2;
         let pm = PeerMap::new().await?;
         log::info!("serial={}", serial);
+        let web_port: i32 = get_arg("web-port").parse().unwrap_or(0);
+        if web_port > 0 {
+            let password = std::env::var("WEB_ADMIN_PASSWORD").unwrap_or_default();
+            if password.is_empty() {
+                log::warn!("web admin disabled: WEB_ADMIN_PASSWORD is empty");
+            } else {
+                let web_dir = get_arg_or("web-dir", "./admin".to_owned());
+                crate::web::start(pm.clone(), web_port as u16, web_dir, password).await?;
+            }
+        }
         let rendezvous_servers = get_servers(&get_arg("rendezvous-servers"), "rendezvous-servers");
         log::info!("Listening on tcp/udp :{}", port);
         log::info!("Listening on tcp :{}, extra port for NAT test", nat_port);

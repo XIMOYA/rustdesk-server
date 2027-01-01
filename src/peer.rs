@@ -177,4 +177,26 @@ impl PeerMap {
     pub(crate) async fn is_in_memory(&self, id: &str) -> bool {
         self.map.read().await.contains_key(id)
     }
+
+    // 管理页用: 内存里 peer 的快照 (id, 连接地址, 距上次注册的毫秒数, info 里的 ip)
+    #[inline]
+    pub(crate) async fn list_in_memory(&self) -> Vec<(String, SocketAddr, i64, String)> {
+        let map = self.map.read().await;
+        let mut out = Vec::with_capacity(map.len());
+        for (id, p) in map.iter() {
+            let r = p.read().await;
+            out.push((
+                id.clone(),
+                r.socket_addr,
+                r.last_reg_time.elapsed().as_millis() as i64,
+                r.info.ip.clone(),
+            ));
+        }
+        out
+    }
+
+    #[inline]
+    pub(crate) async fn remove_in_memory(&self, id: &str) {
+        self.map.write().await.remove(id);
+    }
 }

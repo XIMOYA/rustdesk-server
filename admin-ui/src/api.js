@@ -1,0 +1,49 @@
+// admin-ui/src/api.js
+// 后端 /api/* 的薄封装；token 存 localStorage
+const TOKEN_KEY = 'rustdesk_admin_token'
+
+export function getToken() {
+  return localStorage.getItem(TOKEN_KEY) || ''
+}
+
+export function setToken(token) {
+  if (token) localStorage.setItem(TOKEN_KEY, token)
+  else localStorage.removeItem(TOKEN_KEY)
+}
+
+async function request(path, options = {}) {
+  const headers = { ...(options.headers || {}) }
+  if (options.body !== undefined) headers['Content-Type'] = 'application/json'
+  const token = getToken()
+  if (token) headers['Authorization'] = `Bearer ${token}`
+  const res = await fetch(path, { ...options, headers })
+  let data = null
+  try {
+    data = await res.json()
+  } catch (e) {
+    // 非 JSON 响应
+  }
+  if (res.status === 401) {
+    setToken('')
+    const err = new Error((data && data.error) || '未登录或登录已过期')
+    err.unauthorized = true
+    throw err
+  }
+  if (!res.ok) {
+    throw new Error((data && data.error) || `请求失败 (${res.status})`)
+  }
+  return data
+}
+
+export const api = {
+  login: (password) =>
+    request('/api/login', { method: 'POST', body: JSON.stringify({ password }) }),
+  peers: () => request('/api/peers'),
+  setNote: (id, note) =>
+    request(`/api/peers/${encodeURIComponent(id)}/note`, {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    }),
+  deletePeer: (id) =>
+    request(`/api/peers/${encodeURIComponent(id)}/delete`, { method: 'POST' }),
+}
