@@ -1,0 +1,9 @@
+[package]
+name = "sealload"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+hbb_common = { path = "../../../libs/hbb_common" }
+[workspace]
+[profile.release]
+debug = 1

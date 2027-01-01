@@ -1,0 +1,48 @@
+name: load test
+on:
+  push:
+    branches: [e2e/load-test]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: recursive }
+      - name: Build both servers and the load tool
+        run: |
+          mkdir -p out
+          cargo build --release --locked --bin hbbs && cp target/release/hbbs out/hbbs-before
+          git -C libs/hbb_common apply "$PWD/e2e/load/hbb_common.patch"
+          git apply e2e/load/server.patch
+          cargo build --release --locked --bin hbbs && cp target/release/hbbs out/hbbs-after
+          (cd e2e/load/sealload && CARGO_TARGET_DIR=$RUNNER_TEMP/load cargo build --release --locked && cp $RUNNER_TEMP/load/release/sealload "$GITHUB_WORKSPACE/out/")
+          sha256sum out/*
+      - name: Unit tests with the patches
+        run: set -o pipefail; cargo test --locked --lib 2>&1 | grep -E "^test |test result|panicked|^error"
+      - name: Smoke test
+        run: ulimit -n 65536 || true; W=$PWD/out bash e2e/load/run.sh smoke
+      - uses: actions/upload-artifact@v4
+        with: { name: bin, path: out, retention-days: 3 }
+  load:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        set: [scale50, scale200, storm, buffer, swap, flood, net, soak]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: bin, path: out }
+      - name: ${{ matrix.set }}
+        run: |
+          chmod +x out/*
+          sudo sysctl -qw fs.nr_open=2000000 net.core.rmem_max=67108864 || true
+          sudo sysctl -qw fs.file-max=4000000 || true
+          for c in "PREROUTING -i" "OUTPUT -o"; do sudo iptables -t raw -A $c lo -j NOTRACK || true; done
+          sudo prlimit --pid $$ --nofile=1000000:1000000
+          W=$PWD/out bash e2e/load/run.sh ${{ matrix.set }}
