@@ -4,6 +4,7 @@
 use crate::peer::PeerMap;
 use axum::{
     extract::{OriginalUri, Path},
+    handler::Handler,
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -252,7 +253,7 @@ pub async fn start(pm: PeerMap, port: u16, web_dir: String, password: String) ->
         .route("/api/peers", get(peers))
         .route("/api/peers/:id/note", post(set_note))
         .route("/api/peers/:id/delete", post(delete_peer))
-        .fallback(static_files)
+        .fallback(static_files.into_service())
         .layer(Extension(state));
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     log::info!("admin web: http://{} (dir: {})", addr, web_dir);
