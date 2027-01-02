@@ -59,9 +59,141 @@ type Sender = mpsc::UnboundedSender<Data>;
 type Receiver = mpsc::UnboundedReceiver<Data>;
 type EncryptState = Arc<Mutex<Option<Encrypt>>>;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-// 同一条 TCP/WS 连接的所有输出（响应、保活、信令推送、打洞结果）共用一个写入端。
-// 打洞只登记这个写入端的引用，连接任务始终保留自己的写入能力。
-type SharedSink = Arc<Mutex<Sink>>;
+const WRITE_QUEUE: usize = 16;
+
+enum Outgoing {
+    Msg(RendezvousMessage),
+    // 空的原始帧，保活用，不加密
+    Empty,
+}
+
+struct WriterShared {
+    dead: AtomicBool,
+    // 写失败或入队超时后通知连接循环退出，容量 1 即可
+    closed_tx: mpsc::Sender<()>,
+}
+
+// 连接的唯一写入方：所有消息按入队顺序加密并写出，nonce 顺序即写出顺序
+#[derive(Clone)]
+struct ConnWriter {
+    tx: mpsc::Sender<Outgoing>,
+    shared: Arc<WriterShared>,
+    write_timeout: Duration,
+    // 连接身份，tcp_punch 条目清理时用来比对归属
+    conn: Arc<()>,
+}
+
+impl ConnWriter {
+    fn spawn(
+        sink: Sink,
+        encrypt: EncryptState,
+        write_timeout: Duration,
+    ) -> (Self, mpsc::Receiver<()>) {
+        let (tx, rx) = mpsc::channel::<Outgoing>(WRITE_QUEUE);
+        let (closed_tx, closed_rx) = mpsc::channel::<()>(1);
+        let shared = Arc::new(WriterShared {
+            dead: AtomicBool::new(false),
+            closed_tx,
+        });
+        let writer = Self {
+            tx,
+            shared: shared.clone(),
+            write_timeout,
+            conn: Arc::new(()),
+        };
+        tokio::spawn(write_loop(sink, encrypt, rx, shared, write_timeout));
+        (writer, closed_rx)
+    }
+
+    fn is_dead(&self) -> bool {
+        self.shared.dead.load(Ordering::SeqCst)
+    }
+
+    fn mark_dead(&self) {
+        if !self.shared.dead.swap(true, Ordering::SeqCst) {
+            let _ = self.shared.closed_tx.try_send(());
+        }
+    }
+
+    fn same_conn(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.conn, &other.conn)
+    }
+
+    // 入队；排队超时或写端已失败都返回错误，由调用方决定断开连接
+    async fn send(&self, job: Outgoing) -> ResultType<()> {
+        if self.is_dead() {
+            bail!("connection writer closed");
+        }
+        match tokio::time::timeout(self.write_timeout, self.tx.send(job)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => {
+                self.mark_dead();
+                bail!("connection writer closed");
+            }
+            Err(_) => {
+                self.mark_dead();
+                bail!("connection writer queue timeout");
+            }
+        }
+    }
+
+    async fn send_msg(&self, msg: RendezvousMessage) -> ResultType<()> {
+        self.send(Outgoing::Msg(msg)).await
+    }
+
+    async fn send_keepalive(&self) -> ResultType<()> {
+        self.send(Outgoing::Empty).await
+    }
+}
+
+async fn write_loop(
+    mut sink: Sink,
+    encrypt: EncryptState,
+    mut rx: mpsc::Receiver<Outgoing>,
+    shared: Arc<WriterShared>,
+    write_timeout: Duration,
+) {
+    while let Some(job) = rx.recv().await {
+        let bytes = match job {
+            Outgoing::Empty => Vec::new(),
+            Outgoing::Msg(msg) => {
+                let mut bytes = match msg.write_to_bytes() {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        log::warn!("serialize message failed: {}", err);
+                        continue;
+                    }
+                };
+                // 加密和写出都在这个任务里按入队顺序做，nonce 顺序不会乱
+                if let Some(enc) = encrypt.lock().await.as_mut() {
+                    bytes = enc.enc(&bytes);
+                }
+                bytes
+            }
+        };
+        if let Err(err) = write_frame(&mut sink, bytes, write_timeout).await {
+            log::warn!("connection write failed, closing: {}", err);
+            if !shared.dead.swap(true, Ordering::SeqCst) {
+                let _ = shared.closed_tx.try_send(());
+            }
+            break;
+        }
+    }
+}
+
+// 写超时或出错后这个 Sink 不能再用（帧可能只写了一半），由 write_loop 断开整个连接
+async fn write_frame(sink: &mut Sink, bytes: Vec<u8>, write_timeout: Duration) -> ResultType<()> {
+    match sink {
+        Sink::TcpStream(s) => {
+            tokio::time::timeout(write_timeout, s.send(Bytes::from(bytes))).await??;
+        }
+        Sink::Ws(ws) => {
+            tokio::time::timeout(write_timeout, ws.send(tungstenite::Message::Binary(bytes)))
+                .await??;
+        }
+    }
+    Ok(())
+}
 
 struct TcpRegistration {
     tx: PeerTx,
@@ -98,7 +230,7 @@ struct Inner {
 
 #[derive(Clone)]
 pub struct RendezvousServer {
-    tcp_punch: Arc<Mutex<HashMap<SocketAddr, (SharedSink, EncryptState)>>>,
+    tcp_punch: Arc<Mutex<HashMap<SocketAddr, ConnWriter>>>,
     pm: PeerMap,
     tx: Sender,
     relay_servers: Arc<RelayServers>,
@@ -606,7 +738,7 @@ impl RendezvousServer {
     async fn handle_tcp(
         &mut self,
         bytes: &[u8],
-        sink: &SharedSink,
+        writer: &ConnWriter,
         addr: SocketAddr,
         key: &str,
         ws: bool,
@@ -643,17 +775,17 @@ impl RendezvousServer {
                     return FrameStatus::Valid;
                 }
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
-                    // 注册连接上也可能发起打洞，这里只登记共享写入端，不能把 sink 从连接任务里取走。
-                    self.stash_tcp_punch(addr, sink, encrypt).await;
+                    // 注册连接上也可能发起打洞，这里只登记本连接的写入句柄，连接任务自己照常收帧
+                    self.stash_tcp_punch(addr, writer).await;
                     allow_err!(
-                        self.handle_tcp_punch_hole_request(addr, ph, key, ws, sink, encrypt)
+                        self.handle_tcp_punch_hole_request(addr, ph, key, ws, writer)
                             .await
                     );
                     return FrameStatus::Valid;
                 }
                 Some(rendezvous_message::Union::RequestRelay(mut rf)) => {
-                    // 中继响应后续要靠地址回推，同样只登记共享写入端。
-                    self.stash_tcp_punch(addr, sink, encrypt).await;
+                    // 中继响应后续要靠地址回推，同样只登记本连接的写入句柄
+                    self.stash_tcp_punch(addr, writer).await;
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
                         let mut msg_out = RendezvousMessage::new();
                         let id = rf.id.clone();
@@ -703,18 +835,18 @@ impl RendezvousServer {
                         res.cu = MessageField::from_option(Some(cu));
                     }
                     msg_out.set_test_nat_response(res);
-                    allow_err!(Self::send_to_sink(sink, msg_out, encrypt).await);
+                    allow_err!(writer.send_msg(msg_out).await);
                 }
                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
                     let Some(reg) = registration else {
                         // WS 只处理打洞和中继，没有注册通道。
                         let msg = Self::register_response(register_pk_response::Result::NOT_SUPPORT);
-                        allow_err!(Self::send_to_sink(sink, msg, encrypt).await);
+                        allow_err!(writer.send_msg(msg).await);
                         return FrameStatus::Close;
                     };
                     let (msg_out, accepted) = self.handle_register_pk(rk, addr, Some(reg)).await;
                     if let Some(msg_out) = msg_out {
-                        if let Err(err) = Self::send_to_sink(sink, msg_out, encrypt).await {
+                        if let Err(err) = writer.send_msg(msg_out).await {
                             log::warn!("register response to {} failed: {}", addr, err);
                             return FrameStatus::Close;
                         }
@@ -1038,70 +1170,40 @@ impl RendezvousServer {
 
     // 登记 addr 发起的打洞/中继请求来自这条连接；条目只在连接收尾时清理，所以
     // 后续 PunchHoleResponse/RelayResponse 都能回推到发起方的连接上。
-    async fn stash_tcp_punch(&self, addr: SocketAddr, sink: &SharedSink, encrypt: &EncryptState) {
+    async fn stash_tcp_punch(&self, addr: SocketAddr, writer: &ConnWriter) {
         self.tcp_punch
             .lock()
             .await
-            .insert(try_into_v4(addr), (sink.clone(), encrypt.clone()));
+            .insert(try_into_v4(addr), writer.clone());
     }
 
-    async fn tcp_punch_entry(&self, addr: SocketAddr) -> Option<(SharedSink, EncryptState)> {
+    async fn tcp_punch_entry(&self, addr: SocketAddr) -> Option<ConnWriter> {
         self.tcp_punch
             .lock()
             .await
             .get(&try_into_v4(addr))
-            .map(|(sink, encrypt)| (sink.clone(), encrypt.clone()))
+            .cloned()
     }
 
     // 只清自己登记的条目；端口/NAT 复用后同地址可能已是新连接，不能误删。
-    async fn remove_tcp_punch(&self, addr: SocketAddr, sink: &SharedSink) {
+    async fn remove_tcp_punch(&self, addr: SocketAddr, writer: &ConnWriter) {
         let mut map = self.tcp_punch.lock().await;
         let key = try_into_v4(addr);
-        if map
-            .get(&key)
-            .map_or(false, |(owner, _)| Arc::ptr_eq(owner, sink))
-        {
+        if map.get(&key).map_or(false, |owner| owner.same_conn(writer)) {
             map.remove(&key);
         }
     }
 
     #[inline]
     async fn send_to_tcp(&mut self, msg: RendezvousMessage, addr: SocketAddr) {
-        if let Some((sink, encrypt)) = self.tcp_punch_entry(addr).await {
+        if let Some(writer) = self.tcp_punch_entry(addr).await {
+            // 对端不读时这里只会在写任务的写超时或入队超时里失败，不阻塞当前连接的收发
             tokio::spawn(async move {
-                allow_err!(Self::send_to_sink(&sink, msg, &encrypt).await);
+                allow_err!(writer.send_msg(msg).await);
             });
         } else {
-            log::debug!("send_to_tcp: no tcp sink for {:?}", addr);
+            log::debug!("send_to_tcp: no tcp writer for {:?}", addr);
         }
-    }
-
-    #[inline]
-    async fn send_to_sink(
-        sink: &SharedSink,
-        msg: RendezvousMessage,
-        encrypt: &EncryptState,
-    ) -> ResultType<()> {
-        let mut bytes = msg.write_to_bytes()?;
-        if let Some(enc) = encrypt.lock().await.as_mut() {
-            bytes = enc.enc(&bytes);
-        }
-        Self::send_bytes(sink, bytes).await
-    }
-
-    // 空帧保活不经过加密；写超时后不能继续复用已经写了一部分的帧。
-    async fn send_bytes(sink: &SharedSink, bytes: Vec<u8>) -> ResultType<()> {
-        let mut sink = sink.lock().await;
-        match &mut *sink {
-            Sink::TcpStream(s) => {
-                tokio::time::timeout(WRITE_TIMEOUT, s.send(Bytes::from(bytes))).await??;
-            }
-            Sink::Ws(ws) => {
-                tokio::time::timeout(WRITE_TIMEOUT, ws.send(tungstenite::Message::Binary(bytes)))
-                    .await??;
-            }
-        }
-        Ok(())
     }
 
     #[inline]
@@ -1110,10 +1212,10 @@ impl RendezvousServer {
         msg: RendezvousMessage,
         addr: SocketAddr,
     ) -> ResultType<()> {
-        let Some((sink, encrypt)) = self.tcp_punch_entry(addr).await else {
+        let Some(writer) = self.tcp_punch_entry(addr).await else {
             bail!("no TCP sink for {}", addr);
         };
-        Self::send_to_sink(&sink, msg, &encrypt).await
+        writer.send_msg(msg).await
     }
 
     // 登记地址与下发通道必须来自同一台设备，过期 TCP 地址不能当成 UDP 目标。
@@ -1159,8 +1261,7 @@ impl RendezvousServer {
         ph: PunchHoleRequest,
         key: &str,
         ws: bool,
-        sink: &SharedSink,
-        encrypt: &EncryptState,
+        writer: &ConnWriter,
     ) -> ResultType<()> {
         let id = ph.id.clone();
         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
@@ -1168,7 +1269,7 @@ impl RendezvousServer {
             self.send_to_peer(msg, &id, to_addr).await?;
         } else {
             // 错误响应直接写回请求方自己的连接，不按地址查表，避免同地址的新连接误收。
-            Self::send_to_sink(sink, msg, encrypt).await?;
+            writer.send_msg(msg).await?;
         }
         Ok(())
     }
@@ -1465,11 +1566,12 @@ impl RendezvousServer {
             ws,
             Duration::from_secs(10),
             Duration::from_millis(REG_TIMEOUT),
+            WRITE_TIMEOUT,
         )
         .await
     }
 
-    // 保活周期和读超时作为参数传入，测试里可以用短超时走完连接的生命周期。
+    // 保活周期、读超时和写超时作为参数传入，测试里可以用短超时走完连接的生命周期。
     async fn handle_listener_conn(
         &mut self,
         stream: TcpStream,
@@ -1478,8 +1580,9 @@ impl RendezvousServer {
         ws: bool,
         keepalive_period: Duration,
         read_timeout: Duration,
+        write_timeout: Duration,
     ) -> ResultType<()> {
-        let sink: SharedSink;
+        let writer: ConnWriter;
         if ws {
             use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
             let callback = |req: &Request, response: Response| {
@@ -1499,23 +1602,32 @@ impl RendezvousServer {
             };
             let ws_stream = tokio_tungstenite::accept_hdr_async(stream, callback).await?;
             let (a, mut b) = ws_stream.split();
-            sink = Arc::new(Mutex::new(Sink::Ws(a)));
             let encrypt: EncryptState = Arc::new(Mutex::new(None));
+            let (w, mut writer_closed) = ConnWriter::spawn(Sink::Ws(a), encrypt.clone(), write_timeout);
+            writer = w;
             let mut ephemeral_sk: Option<box_::SecretKey> = None;
-            while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
-                if let tungstenite::Message::Binary(bytes) = msg {
-                    let status = self.handle_tcp(
-                        &bytes, &sink, addr, key, ws, &encrypt, &mut ephemeral_sk, None,
-                    ).await;
-                    if matches!(status, FrameStatus::Close) {
-                        break;
+            loop {
+                tokio::select! {
+                    _ = writer_closed.recv() => break,
+                    msg = timeout(30_000, b.next()) => match msg {
+                        Ok(Some(Ok(tungstenite::Message::Binary(bytes)))) => {
+                            let status = self.handle_tcp(
+                                &bytes, &writer, addr, key, ws, &encrypt, &mut ephemeral_sk, None,
+                            ).await;
+                            if matches!(status, FrameStatus::Close) {
+                                break;
+                            }
+                        }
+                        Ok(Some(Ok(_))) => continue,
+                        _ => break,
                     }
                 }
             }
         } else {
             let (a, mut b) = Framed::new(stream, BytesCodec::new()).split();
-            sink = Arc::new(Mutex::new(Sink::TcpStream(a)));
             let encrypt: EncryptState = Arc::new(Mutex::new(None));
+            let (w, mut writer_closed) = ConnWriter::spawn(Sink::TcpStream(a), encrypt.clone(), write_timeout);
+            writer = w;
             let mut ephemeral_sk: Option<box_::SecretKey> = None;
             // secure_tcp 握手: 服务器必须先发签名的临时公钥。客户端的 key_exchange()
             // 等到它之前一个字节都不会发, 原版 hbbs 不发, 客户端 18 秒后超时重连。
@@ -1534,7 +1646,7 @@ impl RendezvousServer {
                     keys: vec![Bytes::from(signed)],
                     ..Default::default()
                 });
-                Self::send_to_sink(&sink, msg_out, &encrypt).await?;
+                writer.send_msg(msg_out).await?;
                 ephemeral_sk = Some(our_sk);
             }
             let (tx, mut peer_rx) = mpsc::unbounded_channel::<RendezvousMessage>();
@@ -1545,6 +1657,10 @@ impl RendezvousServer {
             while TokioInstant::now() < deadline {
                 tokio::select! {
                     _ = sleep_until(deadline) => break,
+                    _ = writer_closed.recv() => {
+                        log::warn!("writer for {} failed, closing", addr);
+                        break;
+                    }
                     res = b.next() => {
                         let Some(Ok(mut bytes)) = res else { break };
                         let received = TokioInstant::now();
@@ -1559,7 +1675,7 @@ impl RendezvousServer {
                         }
                         if !bytes.is_empty() {
                             match self.handle_tcp(
-                                &bytes, &sink, addr, key, ws, &encrypt,
+                                &bytes, &writer, addr, key, ws, &encrypt,
                                 &mut ephemeral_sk, Some(&mut reg),
                             ).await {
                                 FrameStatus::Close => break,
@@ -1577,7 +1693,7 @@ impl RendezvousServer {
                         if !self.check_tcp_peer(&reg, addr, false).await {
                             break;
                         }
-                        if let Err(err) = Self::send_to_sink(&sink, msg, &encrypt).await {
+                        if let Err(err) = writer.send_msg(msg).await {
                             log::warn!("send to {} failed: {}", addr, err);
                             break;
                         }
@@ -1586,7 +1702,7 @@ impl RendezvousServer {
                         if !self.check_tcp_peer(&reg, addr, false).await {
                             break;
                         }
-                        if let Err(err) = Self::send_bytes(&sink, Vec::new()).await {
+                        if let Err(err) = writer.send_keepalive().await {
                             log::warn!("keepalive to {} failed: {}", addr, err);
                             break;
                         }
@@ -1595,8 +1711,9 @@ impl RendezvousServer {
             }
             self.disconnect_tcp_peer(&reg, addr).await;
         }
-        // 连接结束后只清自己登记的 tcp_punch 条目，同地址的新连接不受影响。
-        self.remove_tcp_punch(addr, &sink).await;
+        // 连接结束：拒绝后续入队，只清自己登记的 tcp_punch 条目，同地址的新连接不受影响。
+        writer.mark_dead();
+        self.remove_tcp_punch(addr, &writer).await;
         log::debug!("Tcp connection from {:?} closed", addr);
         Ok(())
     }
@@ -1820,7 +1937,32 @@ mod tests {
         }
     }
 
-    // 注册连接在同一个连接上打洞后，保活仍走共享写入端（不断线）；读截止时间到达才断开并清理。
+    fn nat_response(port: i32) -> RendezvousMessage {
+        let mut msg = RendezvousMessage::new();
+        msg.set_test_nat_response(TestNatResponse {
+            port: port as _,
+            ..Default::default()
+        });
+        msg
+    }
+
+    async fn register(tx: &mut TcpStreamSink, rx: &mut ConnStream, id: &str) {
+        let mut msg = RendezvousMessage::new();
+        msg.set_register_pk(RegisterPk {
+            id: id.to_owned(),
+            uuid: Bytes::from(vec![1u8; 16]),
+            pk: Bytes::from(vec![2u8; 32]),
+            ..Default::default()
+        });
+        tx.send(to_bytes(&msg)).await.unwrap();
+        let resp = next_msg(rx, Duration::from_secs(5)).await;
+        let Some(rendezvous_message::Union::RegisterPkResponse(resp)) = resp.union else {
+            panic!("expected RegisterPkResponse");
+        };
+        assert_eq!(resp.result.value(), register_pk_response::Result::OK as i32);
+    }
+
+    // 注册连接在同一个连接上打洞后，保活仍走本连接的写任务（不断线）；读截止时间到达才断开并清理。
     #[tokio::test]
     async fn registered_tcp_punch_keeps_keepalive_until_read_deadline() {
         const ID: &str = "tcp-test-1";
@@ -1836,8 +1978,9 @@ mod tests {
                     peer_addr,
                     "",
                     false,
-                    Duration::from_millis(50),
-                    Duration::from_millis(1500),
+                    Duration::from_millis(100),
+                    Duration::from_secs(3),
+                    Duration::from_secs(2),
                 )
                 .await
                 .unwrap();
@@ -1845,31 +1988,18 @@ mod tests {
         });
         let stream = TcpStream::connect(listen_addr).await.unwrap();
         let (mut tx, mut rx) = Framed::new(stream, BytesCodec::new()).split();
-
-        let mut msg = RendezvousMessage::new();
-        msg.set_register_pk(RegisterPk {
-            id: ID.to_owned(),
-            uuid: Bytes::from(vec![1u8; 16]),
-            pk: Bytes::from(vec![2u8; 32]),
-            ..Default::default()
-        });
-        tx.send(to_bytes(&msg)).await.unwrap();
-        let resp = next_msg(&mut rx, Duration::from_secs(2)).await;
-        let Some(rendezvous_message::Union::RegisterPkResponse(resp)) = resp.union else {
-            panic!("expected RegisterPkResponse");
-        };
-        assert_eq!(resp.result.value(), register_pk_response::Result::OK as i32);
+        register(&mut tx, &mut rx, ID).await;
         let peer = pm.get_in_memory(ID).await.unwrap();
         assert!(peer.read().await.is_online());
 
-        // 同一条注册连接上发起打洞；目标不存在，服务器从这个共享写入端直接回错误响应
+        // 同一条注册连接上发起打洞；目标不存在，服务器从本连接的写任务回错误响应
         let mut msg = RendezvousMessage::new();
         msg.set_punch_hole_request(PunchHoleRequest {
             id: "missing-id".to_owned(),
             ..Default::default()
         });
         tx.send(to_bytes(&msg)).await.unwrap();
-        let resp = next_msg(&mut rx, Duration::from_secs(2)).await;
+        let resp = next_msg(&mut rx, Duration::from_secs(5)).await;
         let Some(rendezvous_message::Union::PunchHoleResponse(resp)) = resp.union else {
             panic!("expected PunchHoleResponse");
         };
@@ -1879,7 +2009,7 @@ mod tests {
         );
 
         // 打洞后保活仍能写出：收到空帧，连接保持在线
-        let frame = next_frame(&mut rx, Duration::from_secs(2)).await;
+        let frame = next_frame(&mut rx, Duration::from_secs(5)).await;
         assert!(
             matches!(frame, Some(Ok(ref f)) if f.is_empty()),
             "expected keepalive frame"
@@ -1887,7 +2017,7 @@ mod tests {
         assert!(peer.read().await.is_online());
 
         // 客户端不再回帧：主动写入不续期，服务端在读截止时间到达后断开并清掉 tcp_punch 条目
-        let closed = tokio::time::timeout(Duration::from_secs(6), async {
+        let closed = tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(frame) = rx.next().await {
                 assert!(
                     frame.unwrap().is_empty(),
@@ -1916,20 +2046,229 @@ mod tests {
         let _s1 = listener.accept().await.unwrap();
         let c2 = TcpStream::connect(listen_addr).await.unwrap();
         let _s2 = listener.accept().await.unwrap();
-        let (old, _old_rx) = Framed::new(c1, BytesCodec::new()).split();
-        let (new, _new_rx) = Framed::new(c2, BytesCodec::new()).split();
-        let old: SharedSink = Arc::new(Mutex::new(Sink::TcpStream(old)));
-        let new: SharedSink = Arc::new(Mutex::new(Sink::TcpStream(new)));
-        let encrypt: EncryptState = Arc::new(Mutex::new(None));
+        let (old_sink, _old_rx) = Framed::new(c1, BytesCodec::new()).split();
+        let (new_sink, _new_rx) = Framed::new(c2, BytesCodec::new()).split();
+        let old_enc: EncryptState = Arc::new(Mutex::new(None));
+        let new_enc: EncryptState = Arc::new(Mutex::new(None));
+        let (old, _a) = ConnWriter::spawn(Sink::TcpStream(old_sink), old_enc, Duration::from_secs(1));
+        let (new, _b) = ConnWriter::spawn(Sink::TcpStream(new_sink), new_enc, Duration::from_secs(1));
         let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
-        server.stash_tcp_punch(addr, &old, &encrypt).await;
-        server.stash_tcp_punch(addr, &new, &encrypt).await;
+        server.stash_tcp_punch(addr, &old).await;
+        server.stash_tcp_punch(addr, &new).await;
         server.remove_tcp_punch(addr, &old).await;
         let entry = server.tcp_punch_entry(addr).await;
-        assert!(entry
-            .as_ref()
-            .map_or(false, |(sink, _)| Arc::ptr_eq(sink, &new)));
+        assert!(entry.as_ref().map_or(false, |w| w.same_conn(&new)));
         server.remove_tcp_punch(addr, &new).await;
         assert!(server.tcp_punch_entry(addr).await.is_none());
+    }
+
+    // 两个并发发送方往同一条连接写加密消息，nonce 顺序必须等于写出顺序，客户端能逐帧解开。
+    #[tokio::test]
+    async fn concurrent_encrypted_writes_keep_nonce_order() {
+        let key = b"0123456789abcdef0123456789abcdef".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(listen_addr).await.unwrap();
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let (server_sink, _server_rx) = Framed::new(server_stream, BytesCodec::new()).split();
+        let encrypt: EncryptState = Arc::new(Mutex::new(Some(Encrypt::new(key.clone()))));
+        let (writer, _closed) =
+            ConnWriter::spawn(Sink::TcpStream(server_sink), encrypt, Duration::from_secs(2));
+        let w1 = writer.clone();
+        let w2 = writer.clone();
+        let t1 = tokio::spawn(async move {
+            for i in 0..20 {
+                w1.send_msg(nat_response(i)).await.unwrap();
+            }
+        });
+        let t2 = tokio::spawn(async move {
+            for i in 100..120 {
+                w2.send_msg(nat_response(i)).await.unwrap();
+            }
+        });
+        let (_tx, mut rx) = Framed::new(client, BytesCodec::new()).split();
+        let mut dec = Encrypt::new(key);
+        let mut ports = Vec::new();
+        for _ in 0..40 {
+            let mut frame = tokio::time::timeout(Duration::from_secs(3), rx.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            dec.dec(&mut frame).expect("ciphertext arrived out of nonce order");
+            let msg = RendezvousMessage::parse_from_bytes(&frame).unwrap();
+            match msg.union {
+                Some(rendezvous_message::Union::TestNatResponse(resp)) => {
+                    ports.push(resp.port as i32)
+                }
+                _ => panic!("unexpected message"),
+            }
+        }
+        t1.await.unwrap();
+        t2.await.unwrap();
+        let a: Vec<i32> = ports.iter().copied().filter(|p| *p < 100).collect();
+        let b: Vec<i32> = ports.iter().copied().filter(|p| *p >= 100).collect();
+        assert_eq!(a, (0..20).collect::<Vec<_>>());
+        assert_eq!(b, (100..120).collect::<Vec<_>>());
+    }
+
+    // 客户端不读数据把发送缓冲塞满后，写超时把连接置死并让连接循环退出，设备离线。
+    #[tokio::test]
+    async fn write_timeout_marks_connection_dead() {
+        const ID: &str = "tcp-test-2";
+        let pm = PeerMap::in_memory().await.unwrap();
+        let mut server = test_server(pm.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (stream, peer_addr) = listener.accept().await.unwrap();
+            server
+                .handle_listener_conn(
+                    stream,
+                    peer_addr,
+                    "",
+                    false,
+                    Duration::from_secs(10),
+                    Duration::from_secs(5),
+                    Duration::from_millis(200),
+                )
+                .await
+                .unwrap();
+            server
+        });
+        let stream = TcpStream::connect(listen_addr).await.unwrap();
+        let (mut tx, mut rx) = Framed::new(stream, BytesCodec::new()).split();
+        register(&mut tx, &mut rx, ID).await;
+        let peer = pm.get_in_memory(ID).await.unwrap();
+        assert!(peer.read().await.is_online());
+
+        // 客户端这时起不再读，服务端往连接里灌大消息，发送缓冲塞满后写超时
+        let peer_tx = match &peer.read().await.route {
+            PeerRoute::Tcp(tx) => tx.clone(),
+            _ => panic!("expected tcp route"),
+        };
+        let big = Bytes::from(vec![7u8; 1024 * 1024]);
+        for _ in 0..32 {
+            let mut msg = RendezvousMessage::new();
+            msg.set_key_exchange(KeyExchange {
+                keys: vec![big.clone()],
+                ..Default::default()
+            });
+            if peer_tx.send(msg).is_err() {
+                break;
+            }
+        }
+        let mut offline = false;
+        for _ in 0..100 {
+            if !peer.read().await.is_online() {
+                offline = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(offline, "peer should go offline after a write timeout");
+        let server = server_task.await.unwrap();
+        assert!(server.tcp_punch.lock().await.is_empty());
+    }
+
+    // A 注册后在同一条连接上打洞/请求中继，B 的应答经 tcp_punch 回推到 A 的连接。
+    #[tokio::test]
+    async fn punch_and_relay_responses_route_back_to_requester() {
+        const A_ID: &str = "peer-a-01";
+        const B_ID: &str = "peer-b-01";
+        let pm = PeerMap::in_memory().await.unwrap();
+        let server = test_server(pm.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, peer_addr)) = listener.accept().await else {
+                    break;
+                };
+                let mut srv = server.clone();
+                tokio::spawn(async move {
+                    let _ = srv
+                        .handle_listener_conn(
+                            stream,
+                            peer_addr,
+                            "",
+                            false,
+                            Duration::from_secs(10),
+                            Duration::from_secs(5),
+                            Duration::from_secs(2),
+                        )
+                        .await;
+                });
+            }
+        });
+        let a_stream = TcpStream::connect(listen_addr).await.unwrap();
+        let b_stream = TcpStream::connect(listen_addr).await.unwrap();
+        let (mut a_tx, mut a_rx) = Framed::new(a_stream, BytesCodec::new()).split();
+        let (mut b_tx, mut b_rx) = Framed::new(b_stream, BytesCodec::new()).split();
+        register(&mut a_tx, &mut a_rx, A_ID).await;
+        register(&mut b_tx, &mut b_rx, B_ID).await;
+
+        // 打洞：A 请求连 B，B 收到打洞转交后回对应应答，服务器按地址把结果推回 A
+        let mut msg = RendezvousMessage::new();
+        msg.set_punch_hole_request(PunchHoleRequest {
+            id: B_ID.to_owned(),
+            ..Default::default()
+        });
+        a_tx.send(to_bytes(&msg)).await.unwrap();
+        match next_msg(&mut b_rx, Duration::from_secs(5)).await.union {
+            Some(rendezvous_message::Union::FetchLocalAddr(f)) => {
+                let mut reply = RendezvousMessage::new();
+                reply.set_local_addr(LocalAddr {
+                    socket_addr: f.socket_addr,
+                    id: B_ID.to_owned(),
+                    ..Default::default()
+                });
+                b_tx.send(to_bytes(&reply)).await.unwrap();
+            }
+            Some(rendezvous_message::Union::PunchHole(p)) => {
+                let mut reply = RendezvousMessage::new();
+                reply.set_punch_hole_sent(PunchHoleSent {
+                    socket_addr: p.socket_addr,
+                    id: B_ID.to_owned(),
+                    ..Default::default()
+                });
+                b_tx.send(to_bytes(&reply)).await.unwrap();
+            }
+            _ => panic!("expected punch request forwarded to B"),
+        }
+        let resp = next_msg(&mut a_rx, Duration::from_secs(5)).await;
+        assert!(
+            matches!(
+                resp.union,
+                Some(rendezvous_message::Union::PunchHoleResponse(_))
+            ),
+            "A should receive the punch hole response pushed by address"
+        );
+
+        // 中继：A 请求中继，B 回 RelayResponse，服务器按地址推回 A
+        let mut msg = RendezvousMessage::new();
+        msg.set_request_relay(RequestRelay {
+            id: B_ID.to_owned(),
+            ..Default::default()
+        });
+        a_tx.send(to_bytes(&msg)).await.unwrap();
+        let relay = next_msg(&mut b_rx, Duration::from_secs(5)).await;
+        let Some(rendezvous_message::Union::RequestRelay(rf)) = relay.union else {
+            panic!("expected RequestRelay forwarded to B");
+        };
+        let mut reply = RendezvousMessage::new();
+        reply.set_relay_response(RelayResponse {
+            socket_addr: rf.socket_addr,
+            ..Default::default()
+        });
+        b_tx.send(to_bytes(&reply)).await.unwrap();
+        let resp = next_msg(&mut a_rx, Duration::from_secs(5)).await;
+        assert!(
+            matches!(
+                resp.union,
+                Some(rendezvous_message::Union::RelayResponse(_))
+            ),
+            "A should receive the relay response pushed by address"
+        );
     }
 }
