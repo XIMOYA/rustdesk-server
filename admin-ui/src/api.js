@@ -107,6 +107,11 @@ export const api = {
     }),
   deleteUserGroup: (guid) =>
     request(`/api/user-groups/${guid}/delete`, { method: 'POST' }),
+  setUserGroupPermissions: (guid, users, groups) =>
+    request(`/api/user-groups/${guid}/permissions`, {
+      method: 'POST',
+      body: JSON.stringify({ users, groups }),
+    }),
   setUserGroupMembers: (guid, users) =>
     request(`/api/user-groups/${guid}/members`, {
       method: 'POST',

@@ -1,3 +1,4 @@
+<!-- admin-ui/src/views/ConnLogsPane.vue：显示近期连接请求及访问控制结果。 -->
 <script setup>
 import { ref, computed, h, onMounted } from 'vue'
 import { createDiscreteApi, NTag } from 'naive-ui'
@@ -16,7 +17,9 @@ const CONN_TYPES = {
   '5': '终端',
 }
 const RESULTS = {
-  ok: { text: '成功', type: 'success' },
+  ok: { text: '已请求', type: 'info' },
+  requested: { text: '已请求', type: 'info' },
+  denied: { text: '已拒绝', type: 'error' },
   offline: { text: '设备离线', type: 'warning' },
   id_not_exist: { text: 'ID 不存在', type: 'error' },
   auth_failed: { text: '密钥不匹配', type: 'error' },

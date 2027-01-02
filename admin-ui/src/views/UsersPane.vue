@@ -1,3 +1,4 @@
+<!-- admin-ui/src/views/UsersPane.vue：管理客户端账号及登录设置。 -->
 <script setup>
 import { ref, computed, h, onMounted } from 'vue'
 import { createDiscreteApi, NTag, NButton, NPopconfirm, NSpace } from 'naive-ui'
@@ -7,6 +8,7 @@ const { message } = createDiscreteApi(['message'])
 
 const loading = ref(false)
 const users = ref([])
+const apiServer = window.location.origin
 
 const createVisible = ref(false)
 const form = ref({
@@ -145,7 +147,7 @@ onMounted(() => refresh(false))
       <n-button size="small" type="primary" @click="createVisible = true">新建用户</n-button>
       <n-button size="small" :loading="loading" @click="refresh(false)">刷新</n-button>
       <n-text depth="3" style="font-size: 12px">
-        客户端「设置 → 网络 → API 服务器」填 http://38.76.196.125:21114 并登录账号后，会同步通讯录和「我的设备」
+        客户端「设置 → 网络 → API 服务器」填 {{ apiServer }} 并登录账号后，会同步通讯录和「我的设备」
       </n-text>
     </n-space>
 

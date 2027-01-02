@@ -1,3 +1,4 @@
+<!-- admin-ui/src/views/UserGroupsPane.vue：维护用户组成员及其设备组授权。 -->
 <script setup>
 import { ref, computed, h, onMounted } from 'vue'
 import { createDiscreteApi, NTag, NButton, NPopconfirm, NSpace } from 'naive-ui'
@@ -75,8 +76,7 @@ function openEdit(row) {
 
 async function saveEdit() {
   try {
-    await api.setUserGroupMembers(editGuid.value, editMembers.value)
-    await api.setUserGroupAccess(editGuid.value, editAccess.value)
+    await api.setUserGroupPermissions(editGuid.value, editMembers.value, editAccess.value)
     editVisible.value = false
     message.success('已保存')
     await refresh()

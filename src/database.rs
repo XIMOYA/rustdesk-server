@@ -1,3 +1,5 @@
+// src/database.rs
+// SQLite 设备注册、管理台数据和客户端设置的持久化。
 use async_trait::async_trait;
 use hbb_common::{log, ResultType};
 use sqlx::{
@@ -45,6 +47,13 @@ pub struct Peer {
     pub user: Option<Vec<u8>>,
     pub info: String,
     pub status: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PeerChange<'a> {
+    Delete,
+    Note(&'a str),
+    Group(Option<&'a [u8]>),
 }
 
 impl Database {
@@ -255,49 +264,61 @@ impl Database {
     }
 
     pub async fn delete_user_group(&self, guid: &[u8]) -> ResultType<()> {
-        sqlx::query("delete from user_group_member where group_guid = ?")
-            .bind(guid)
-            .execute(self.pool.get().await?.deref_mut())
-            .await?;
-        sqlx::query("delete from user_group_access where group_guid = ?")
-            .bind(guid)
-            .execute(self.pool.get().await?.deref_mut())
-            .await?;
-        sqlx::query("delete from user_group where guid = ?")
-            .bind(guid)
-            .execute(self.pool.get().await?.deref_mut())
-            .await?;
+        let mut conn = self.pool.get().await?;
+        let mut tx = conn.begin().await?;
+        for sql in [
+            "delete from user_group_member where group_guid = ?",
+            "delete from user_group_access where group_guid = ?",
+            "delete from user_group where guid = ?",
+        ] {
+            sqlx::query(sql).bind(guid).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
-    pub async fn set_user_group_members(&self, guid: &[u8], users: &[Vec<u8>]) -> ResultType<()> {
-        sqlx::query("delete from user_group_member where group_guid = ?")
-            .bind(guid)
-            .execute(self.pool.get().await?.deref_mut())
-            .await?;
-        for u in users {
-            sqlx::query("insert or ignore into user_group_member(user_guid, group_guid) values(?, ?)")
-                .bind(u)
-                .bind(guid)
-                .execute(self.pool.get().await?.deref_mut())
-                .await?;
+    // None 保留原列表（兼容单独更新成员或授权的旧接口），空列表则清空。
+    pub async fn set_user_group_permissions(
+        &self,
+        guid: &[u8],
+        users: Option<&[Vec<u8>]>,
+        device_groups: Option<&[Vec<u8>]>,
+    ) -> ResultType<bool> {
+        let mut conn = self.pool.get().await?;
+        let mut tx = conn.begin().await?;
+        if sqlx::query("select 1 from user_group where guid = ?")
+            .bind(guid).fetch_optional(&mut *tx).await?.is_none()
+        {
+            return Ok(false);
         }
-        Ok(())
-    }
-
-    pub async fn set_user_group_access(&self, guid: &[u8], device_groups: &[Vec<u8>]) -> ResultType<()> {
-        sqlx::query("delete from user_group_access where group_guid = ?")
-            .bind(guid)
-            .execute(self.pool.get().await?.deref_mut())
-            .await?;
-        for g in device_groups {
-            sqlx::query("insert or ignore into user_group_access(group_guid, device_group_guid) values(?, ?)")
-                .bind(guid)
-                .bind(g)
-                .execute(self.pool.get().await?.deref_mut())
-                .await?;
+        for (sql, ids) in [
+            ("select 1 from app_user where guid = ?", users),
+            ("select 1 from device_group where guid = ?", device_groups),
+        ] {
+            for id in ids.unwrap_or_default() {
+                if sqlx::query(sql).bind(id).fetch_optional(&mut *tx).await?.is_none() {
+                    return Ok(false);
+                }
+            }
         }
-        Ok(())
+        if let Some(users) = users {
+            sqlx::query("delete from user_group_member where group_guid = ?")
+                .bind(guid).execute(&mut *tx).await?;
+            for u in users {
+                sqlx::query("insert into user_group_member(user_guid, group_guid) values(?, ?)")
+                    .bind(u).bind(guid).execute(&mut *tx).await?;
+            }
+        }
+        if let Some(groups) = device_groups {
+            sqlx::query("delete from user_group_access where group_guid = ?")
+                .bind(guid).execute(&mut *tx).await?;
+            for g in groups {
+                sqlx::query("insert into user_group_access(group_guid, device_group_guid) values(?, ?)")
+                    .bind(guid).bind(g).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn get_setting(&self, k: &str) -> ResultType<Option<String>> {
@@ -312,12 +333,27 @@ impl Database {
     }
 
     pub async fn set_setting(&self, k: &str, v: &str) -> ResultType<()> {
-        sqlx::query("insert into settings(k, v) values(?, ?) on conflict(k) do update set v = excluded.v")
-            .bind(k)
-            .bind(v)
-            .execute(self.pool.get().await?.deref_mut())
-            .await?;
+        self.set_settings(&[(k, v)]).await
+    }
+
+    pub async fn set_settings(&self, values: &[(&str, &str)]) -> ResultType<()> {
+        let mut conn = self.pool.get().await?;
+        let mut tx = conn.begin().await?;
+        for &(k, v) in values {
+            sqlx::query("insert into settings(k, v) values(?, ?) on conflict(k) do update set v = excluded.v")
+                .bind(k).bind(v).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         Ok(())
+    }
+
+    pub async fn smtp_settings(&self) -> ResultType<std::collections::HashMap<String, String>> {
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "select k, v from settings where k in ('smtp_host', 'smtp_port', 'smtp_user', 'smtp_from', 'smtp_pass')",
+        )
+        .fetch_all(self.pool.get().await?.deref_mut())
+        .await?;
+        Ok(rows.into_iter().collect())
     }
 
     // 访问控制: 登录用户的组 -> 允许访问的设备组; 设备不在任何组 -> 允许
@@ -361,7 +397,7 @@ impl Database {
         Ok(allowed)
     }
 
-    // 全局策略: (config_options json, updated_at unix 秒)
+    // 全局策略: (config_options json, 以 Unix 秒为基准递增的版本号)
     pub async fn get_strategy(&self) -> ResultType<Option<(String, i64)>> {
         let rows = sqlx::query(
             "select config_options, updated_at from strategy order by updated_at desc limit 1",
@@ -377,18 +413,26 @@ impl Database {
         Ok(None)
     }
 
-    pub async fn set_strategy(&self, config_options: &str, updated_at: i64) -> ResultType<()> {
-        sqlx::query("delete from strategy")
-            .execute(self.pool.get().await?.deref_mut())
-            .await?;
-        let guid = uuid::Uuid::new_v4().as_bytes().to_vec();
-        sqlx::query("insert into strategy(guid, config_options, updated_at) values(?, ?, ?)")
-            .bind(&guid)
-            .bind(config_options)
-            .bind(updated_at)
-            .execute(self.pool.get().await?.deref_mut())
-            .await?;
-        Ok(())
+    pub async fn set_strategy(&self, config_options: &str, now: i64) -> ResultType<i64> {
+        let mut conn = self.pool.get().await?;
+        let mut tx = conn.begin().await?;
+        // 旧版使用随机 GUID。首次保存也必须超过所有旧版本，再清理旧行。
+        sqlx::query(
+            "insert into strategy(guid, config_options, updated_at)
+             values(zeroblob(16), ?, max(?, coalesce((select max(updated_at) from strategy), 0) + 1))
+             on conflict(guid) do update set config_options = excluded.config_options,
+                 updated_at = excluded.updated_at",
+        )
+        .bind(config_options)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("delete from strategy where guid <> zeroblob(16)")
+            .execute(&mut *tx).await?;
+        let version: i64 = sqlx::query_scalar("select updated_at from strategy where guid = zeroblob(16)")
+            .fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(version)
     }
 
     // (key, note, created_at)
@@ -532,18 +576,17 @@ impl Database {
     }
 
     pub async fn delete_user(&self, guid: &[u8]) -> ResultType<()> {
-        sqlx::query("delete from api_token where user_guid = ?")
-            .bind(guid)
-            .execute(self.pool.get().await?.deref_mut())
-            .await?;
-        sqlx::query("delete from address_book where user_guid = ?")
-            .bind(guid)
-            .execute(self.pool.get().await?.deref_mut())
-            .await?;
-        sqlx::query("delete from app_user where guid = ?")
-            .bind(guid)
-            .execute(self.pool.get().await?.deref_mut())
-            .await?;
+        let mut conn = self.pool.get().await?;
+        let mut tx = conn.begin().await?;
+        for sql in [
+            "delete from user_group_member where user_guid = ?",
+            "delete from api_token where user_guid = ?",
+            "delete from address_book where user_guid = ?",
+            "delete from app_user where guid = ?",
+        ] {
+            sqlx::query(sql).bind(guid).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -703,37 +746,72 @@ impl Database {
     }
 
     pub async fn delete_group(&self, guid: &[u8]) -> ResultType<()> {
-        sqlx::query("delete from device_group_member where group_guid = ?")
-            .bind(guid)
-            .execute(self.pool.get().await?.deref_mut())
-            .await?;
-        sqlx::query("delete from device_group where guid = ?")
-            .bind(guid)
-            .execute(self.pool.get().await?.deref_mut())
-            .await?;
+        let mut conn = self.pool.get().await?;
+        let mut tx = conn.begin().await?;
+        for sql in [
+            "delete from user_group_access where device_group_guid = ?",
+            "delete from device_group_member where group_guid = ?",
+            "delete from device_group where guid = ?",
+        ] {
+            sqlx::query(sql).bind(guid).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
-    pub async fn set_peer_group(&self, peer_id: &str, group_guid: Option<&[u8]>) -> ResultType<()> {
-        match group_guid {
-            Some(g) => {
-                sqlx::query(
-                    "insert into device_group_member(peer_id, group_guid) values(?, ?)
-                     on conflict(peer_id) do update set group_guid = excluded.group_guid",
-                )
-                .bind(peer_id)
+    // 单台和批量修改共用事务。先校验完整请求，任何一项不存在都不写入。
+    pub(crate) async fn change_peers(&self, ids: &[String], change: PeerChange<'_>) -> ResultType<bool> {
+        let mut conn = self.pool.get().await?;
+        let mut tx = conn.begin().await?;
+        if let PeerChange::Group(Some(g)) = change {
+            if sqlx::query("select 1 from device_group where guid = ?")
                 .bind(g)
-                .execute(self.pool.get().await?.deref_mut())
-                .await?;
-            }
-            None => {
-                sqlx::query("delete from device_group_member where peer_id = ?")
-                    .bind(peer_id)
-                    .execute(self.pool.get().await?.deref_mut())
-                    .await?;
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_none()
+            {
+                return Ok(false);
             }
         }
-        Ok(())
+        for id in ids {
+            if sqlx::query("select 1 from peer where id = ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+        for id in ids {
+            match change {
+                PeerChange::Delete => {
+                    sqlx::query("delete from device_group_member where peer_id = ?")
+                        .bind(id).execute(&mut *tx).await?;
+                    sqlx::query("delete from device_info where peer_id = ?")
+                        .bind(id).execute(&mut *tx).await?;
+                    sqlx::query("delete from peer where id = ?")
+                        .bind(id).execute(&mut *tx).await?;
+                }
+                PeerChange::Note(note) => {
+                    sqlx::query("update peer set note = nullif(?, '') where id = ?")
+                        .bind(note).bind(id).execute(&mut *tx).await?;
+                }
+                PeerChange::Group(Some(g)) => {
+                    sqlx::query(
+                        "insert into device_group_member(peer_id, group_guid) values(?, ?)
+                         on conflict(peer_id) do update set group_guid = excluded.group_guid",
+                    )
+                    .bind(id).bind(g).execute(&mut *tx).await?;
+                }
+                PeerChange::Group(None) => {
+                    sqlx::query("delete from device_group_member where peer_id = ?")
+                        .bind(id).execute(&mut *tx).await?;
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     // (peer_id, group_guid)
@@ -861,22 +939,24 @@ impl Database {
 
     pub async fn update_pk(
         &self,
-        guid: &Vec<u8>,
+        guid: &[u8],
         id: &str,
         pk: &[u8],
         info: &str,
     ) -> ResultType<()> {
-        sqlx::query!(
-            "update peer set id=?, pk=?, info=? where guid=?",
-            id,
-            pk,
-            info,
-            guid
-        )
-        .execute(self.pool.get().await?.deref_mut())
-        .await?;
+        let res = sqlx::query("update peer set pk = ?, info = ? where guid = ? and id = ?")
+            .bind(pk)
+            .bind(info)
+            .bind(guid)
+            .bind(id)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        if res.rows_affected() != 1 {
+            return Err(SqlxError::RowNotFound.into());
+        }
         Ok(())
     }
+
     // 管理页用: (id, note, created_at, info)
     pub async fn list_peers(&self) -> ResultType<Vec<(String, Option<String>, String, String)>> {
         let rows = sqlx::query(
@@ -896,38 +976,63 @@ impl Database {
         Ok(out)
     }
 
-    pub async fn set_peer_note(&self, id: &str, note: &str) -> ResultType<()> {
-        let note = if note.is_empty() { None } else { Some(note) };
-        sqlx::query("update peer set note = ? where id = ?")
-            .bind(note)
-            .bind(id)
-            .execute(self.pool.get().await?.deref_mut())
-            .await?;
-        Ok(())
-    }
-
-    pub async fn delete_peer(&self, id: &str) -> ResultType<()> {
-        sqlx::query("delete from peer where id = ?")
-            .bind(id)
-            .execute(self.pool.get().await?.deref_mut())
-            .await?;
-        Ok(())
-    }
-
-    // 改 ID: 把 peer 行的 id 从 old_id 改成 new_id
-    pub async fn rename_peer(&self, old_id: &str, new_id: &str) -> ResultType<()> {
-        sqlx::query("update peer set id = ? where id = ?")
+    // GUID 与旧 ID 必须同时命中，避免并发改名错误迁移另一个设备的关联行。
+    pub async fn rename_peer(&self, guid: &[u8], old_id: &str, new_id: &str) -> ResultType<bool> {
+        let mut conn = self.pool.get().await?;
+        let mut tx = conn.begin().await?;
+        let res = sqlx::query("update peer set id = ? where guid = ? and id = ?")
             .bind(new_id)
+            .bind(guid)
             .bind(old_id)
-            .execute(self.pool.get().await?.deref_mut())
+            .execute(&mut *tx)
             .await?;
-        Ok(())
+        if res.rows_affected() != 1 {
+            return Ok(false);
+        }
+        for sql in [
+            "update device_group_member set peer_id = ? where peer_id = ?",
+            "update device_info set peer_id = ? where peer_id = ?",
+        ] {
+            sqlx::query(sql).bind(new_id).bind(old_id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use hbb_common::tokio;
+
+    #[tokio::test]
+    async fn peer_changes_and_strategy_versions() {
+        let db = super::Database {
+            pool: super::Pool::new(super::DbPool { url: "sqlite::memory:".to_owned() }, 1),
+        };
+        db.create_tables().await.unwrap();
+        let guid = db.insert_peer("old001", b"uuid", b"pk", "{}").await.unwrap();
+        let group = db.add_group("test").await.unwrap();
+        let ids = ["old001".to_owned()];
+        assert!(db.change_peers(&ids, super::PeerChange::Group(Some(&group))).await.unwrap());
+        db.set_device_info("old001", "host", "", "", "").await.unwrap();
+        assert!(db.rename_peer(&guid, "old001", "new001").await.unwrap());
+        assert!(!db.rename_peer(&guid, "old001", "new002").await.unwrap());
+        assert!(db.update_pk(&guid, "old001", b"invalid", "{}").await.is_err());
+        assert_eq!(db.list_peer_groups().await.unwrap(), vec![("new001".to_owned(), group)]);
+        assert_eq!(db.list_device_info().await.unwrap()[0].0, "new001");
+
+        let ids = ["new001".to_owned(), "missing".to_owned()];
+        assert!(!db.change_peers(&ids, super::PeerChange::Delete).await.unwrap());
+        assert!(db.get_peer("new001").await.unwrap().is_some());
+        assert!(db.change_peers(&ids[..1], super::PeerChange::Delete).await.unwrap());
+        assert!(db.list_device_info().await.unwrap().is_empty());
+        assert!(db.list_peer_groups().await.unwrap().is_empty());
+
+        assert_eq!(db.set_strategy("{}", 100).await.unwrap(), 100);
+        assert_eq!(db.set_strategy("{}", 100).await.unwrap(), 101);
+        assert_eq!(db.set_strategy("{}", 99).await.unwrap(), 102);
+    }
+
     #[test]
     fn test_insert() {
         insert();

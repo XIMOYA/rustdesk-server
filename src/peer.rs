@@ -1,10 +1,12 @@
+// src/peer.rs
+// 设备缓存、注册持久化与当前 TCP 下发通道。
 use crate::common::*;
 use crate::database;
 use hbb_common::{
     bytes::Bytes,
     log,
     rendezvous_proto::*,
-    tokio::sync::{Mutex, RwLock},
+    tokio::sync::{mpsc, Mutex, RwLock},
     ResultType,
 };
 use serde_derive::{Deserialize, Serialize};
@@ -29,7 +31,17 @@ pub(crate) struct PeerInfo {
     pub(crate) ip: String,
 }
 
+pub(crate) const REG_TIMEOUT: u64 = 30_000;
+pub(crate) type PeerTx = mpsc::UnboundedSender<RendezvousMessage>;
+
+pub(crate) enum PeerRoute {
+    Offline,
+    Udp,
+    Tcp(PeerTx),
+}
+
 pub(crate) struct Peer {
+    pub(crate) route: PeerRoute,
     pub(crate) socket_addr: SocketAddr,
     pub(crate) last_reg_time: Instant,
     pub(crate) guid: Vec<u8>,
@@ -41,9 +53,29 @@ pub(crate) struct Peer {
     pub(crate) reg_pk: (u32, Instant), // how often register_pk
 }
 
+impl Peer {
+    pub(crate) fn is_online(&self) -> bool {
+        !matches!(self.route, PeerRoute::Offline)
+            && self.last_reg_time.elapsed() < std::time::Duration::from_millis(REG_TIMEOUT)
+    }
+
+    pub(crate) fn owns_tcp(&self, addr: SocketAddr, tx: &PeerTx) -> bool {
+        self.socket_addr == addr
+            && matches!(&self.route, PeerRoute::Tcp(current) if current.same_channel(tx))
+    }
+
+    pub(crate) fn disconnect_tcp(&mut self, addr: SocketAddr, tx: &PeerTx) {
+        if self.owns_tcp(addr, tx) {
+            // 断开即离线，保留最后一次实际收到消息的时间。
+            self.route = PeerRoute::Offline;
+        }
+    }
+}
+
 impl Default for Peer {
     fn default() -> Self {
         Self {
+            route: PeerRoute::Offline,
             socket_addr: "0.0.0.0:0".parse().unwrap(),
             last_reg_time: get_expired_time(),
             guid: Vec::new(),
@@ -62,6 +94,8 @@ pub(crate) type LockPeer = Arc<RwLock<Peer>>;
 #[derive(Clone)]
 pub(crate) struct PeerMap {
     map: Arc<RwLock<HashMap<String, LockPeer>>>,
+    // 注册、改 ID、删除及缓存首次加载按同一顺序发布，心跳和信令不走这把锁。
+    pub(crate) mutations: Arc<Mutex<()>>,
     pub(crate) db: database::Database,
 }
 
@@ -84,6 +118,7 @@ impl PeerMap {
         log::info!("DB_URL={}", db);
         let pm = Self {
             map: Default::default(),
+            mutations: Default::default(),
             db: database::Database::new(&db).await?,
         };
         Ok(pm)
@@ -91,81 +126,62 @@ impl PeerMap {
 
     #[inline]
     pub(crate) async fn update_pk(
-        &mut self,
-        id: String,
-        peer: LockPeer,
-        addr: SocketAddr,
+        &self,
+        id: &str,
+        peer: &LockPeer,
         uuid: Bytes,
         pk: Bytes,
         ip: String,
-    ) -> register_pk_response::Result {
-        log::info!("update_pk {} {:?} {:?} {:?}", id, addr, uuid, pk);
-        let (info_str, guid) = {
-            let mut w = peer.write().await;
-            w.socket_addr = addr;
-            w.uuid = uuid.clone();
-            w.pk = pk.clone();
-            w.last_reg_time = Instant::now();
-            w.info.ip = ip;
-            (
-                serde_json::to_string(&w.info).unwrap_or_default(),
-                w.guid.clone(),
-            )
-        };
-        if guid.is_empty() {
-            match self.db.insert_peer(&id, &uuid, &pk, &info_str).await {
-                Err(err) => {
-                    log::error!("db.insert_peer failed: {}", err);
-                    return register_pk_response::Result::SERVER_ERROR;
-                }
-                Ok(guid) => {
-                    peer.write().await.guid = guid;
-                }
-            }
+    ) -> ResultType<()> {
+        let info = PeerInfo { ip };
+        let info_str = serde_json::to_string(&info)?;
+        let guid = peer.read().await.guid.clone();
+        let insert = guid.is_empty();
+        let guid = if insert {
+            self.db.insert_peer(id, &uuid, &pk, &info_str).await?
         } else {
-            if let Err(err) = self.db.update_pk(&guid, &id, &pk, &info_str).await {
-                log::error!("db.update_pk failed: {}", err);
-                return register_pk_response::Result::SERVER_ERROR;
-            }
-            log::info!("pk updated instead of insert");
+            self.db.update_pk(&guid, id, &pk, &info_str).await?;
+            guid
+        };
+        {
+            let mut w = peer.write().await;
+            w.guid = guid;
+            w.uuid = uuid;
+            w.pk = pk;
+            w.info = info;
         }
-        register_pk_response::Result::OK
+        if insert {
+            self.map.write().await.insert(id.to_owned(), peer.clone());
+        }
+        Ok(())
     }
 
     #[inline]
     pub(crate) async fn get(&self, id: &str) -> Option<LockPeer> {
-        let p = self.map.read().await.get(id).cloned();
-        if p.is_some() {
-            return p;
-        } else if let Ok(Some(v)) = self.db.get_peer(id).await {
-            let peer = Peer {
-                guid: v.guid,
-                uuid: v.uuid.into(),
-                pk: v.pk.into(),
-                // user: v.user,
-                info: serde_json::from_str::<PeerInfo>(&v.info).unwrap_or_default(),
-                // disabled: v.status == Some(0),
-                ..Default::default()
-            };
-            let peer = Arc::new(RwLock::new(peer));
-            self.map.write().await.insert(id.to_owned(), peer.clone());
-            return Some(peer);
+        if let Some(p) = self.get_in_memory(id).await {
+            return Some(p);
         }
-        None
+        let _guard = self.mutations.lock().await;
+        self.load_peer(id).await.ok().flatten()
     }
 
-    #[inline]
-    pub(crate) async fn get_or(&self, id: &str) -> LockPeer {
-        if let Some(p) = self.get(id).await {
-            return p;
+    // 调用方持有 mutations，避免旧查询结果覆盖刚注册或改名的设备。
+    pub(crate) async fn load_peer(&self, id: &str) -> ResultType<Option<LockPeer>> {
+        if let Some(p) = self.get_in_memory(id).await {
+            return Ok(Some(p));
         }
-        let mut w = self.map.write().await;
-        if let Some(p) = w.get(id) {
-            return p.clone();
-        }
-        let tmp = LockPeer::default();
-        w.insert(id.to_owned(), tmp.clone());
-        tmp
+        let Some(v) = self.db.get_peer(id).await? else {
+            return Ok(None);
+        };
+        let peer = Arc::new(RwLock::new(Peer {
+            guid: v.guid,
+            uuid: v.uuid.into(),
+            pk: v.pk.into(),
+            info: serde_json::from_str::<PeerInfo>(&v.info).unwrap_or_default(),
+            ..Default::default()
+        }));
+        self.map.write().await.insert(id.to_owned(), peer.clone());
+        Ok(Some(peer))
     }
 
     #[inline]
@@ -178,9 +194,9 @@ impl PeerMap {
         self.map.read().await.contains_key(id)
     }
 
-    // 管理页用: 内存里 peer 的快照 (id, 连接地址, 距上次注册的毫秒数, info 里的 ip)
+    // 管理页设备快照：(id, 连接地址, 距上次注册的毫秒数, IP, 是否在线)
     #[inline]
-    pub(crate) async fn list_in_memory(&self) -> Vec<(String, SocketAddr, i64, String)> {
+    pub(crate) async fn list_in_memory(&self) -> Vec<(String, SocketAddr, i64, String, bool)> {
         let map = self.map.read().await;
         let mut out = Vec::with_capacity(map.len());
         for (id, p) in map.iter() {
@@ -190,6 +206,7 @@ impl PeerMap {
                 r.socket_addr,
                 r.last_reg_time.elapsed().as_millis() as i64,
                 r.info.ip.clone(),
+                r.is_online(),
             ));
         }
         out
@@ -207,5 +224,34 @@ impl PeerMap {
         if let Some(p) = map.remove(old_id) {
             map.insert(new_id.to_owned(), p);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_owns_route_even_when_address_is_reused() {
+        let (old, _old_rx) = mpsc::unbounded_channel();
+        let (current, _rx) = mpsc::unbounded_channel();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 12345));
+        let mut peer = Peer {
+            socket_addr: addr,
+            route: PeerRoute::Tcp(current.clone()),
+            last_reg_time: Instant::now(),
+            ..Default::default()
+        };
+        assert!(!peer.owns_tcp(addr, &old));
+        peer.disconnect_tcp(addr, &old);
+        assert!(peer.owns_tcp(addr, &current));
+        assert!(peer.is_online());
+        peer.disconnect_tcp(addr, &current);
+        assert!(!peer.is_online());
+        assert!(!peer.owns_tcp(addr, &old));
+
+        peer.route = PeerRoute::Udp;
+        peer.disconnect_tcp(addr, &current);
+        assert!(peer.is_online());
     }
 }

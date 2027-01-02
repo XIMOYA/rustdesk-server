@@ -1,3 +1,5 @@
+// src/rendezvous_server.rs
+// 设备注册、在线状态、打洞及中继信令。
 use crate::common::*;
 use crate::peer::*;
 use hbb_common::{
@@ -13,7 +15,7 @@ use hbb_common::{
     log,
     protobuf::{Message as _, MessageField},
     rendezvous_proto::{
-        register_pk_response::Result::{TOO_FREQUENT, UUID_MISMATCH},
+        register_pk_response::Result::{OK, SERVER_ERROR, TOO_FREQUENT, UUID_MISMATCH},
         *,
     },
     tcp::{listen_any, Encrypt, FramedStream},
@@ -23,7 +25,7 @@ use hbb_common::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
         sync::{mpsc, Mutex},
-        time::{interval, Duration},
+        time::{interval, sleep_until, Duration, Instant as TokioInstant},
     },
     tokio_util::codec::Framed,
     try_into_v4,
@@ -47,7 +49,6 @@ enum Data {
     RelayServers(RelayServers),
 }
 
-const REG_TIMEOUT: i64 = 30_000;
 type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
 type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
 enum Sink {
@@ -57,7 +58,18 @@ enum Sink {
 type Sender = mpsc::UnboundedSender<Data>;
 type Receiver = mpsc::UnboundedReceiver<Data>;
 type EncryptState = Arc<Mutex<Option<Encrypt>>>;
-type PeerTx = mpsc::UnboundedSender<RendezvousMessage>;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct TcpRegistration {
+    tx: PeerTx,
+    id: Option<String>,
+}
+
+enum FrameStatus {
+    Valid,
+    Ignored,
+    Close,
+}
 static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
 const CHECK_RELAY_TIMEOUT: u64 = 3_000;
@@ -84,8 +96,6 @@ struct Inner {
 #[derive(Clone)]
 pub struct RendezvousServer {
     tcp_punch: Arc<Mutex<HashMap<SocketAddr, (Sink, EncryptState)>>>,
-    // TCP 注册上来的节点: 连接地址 -> (下发通道, peer id)
-    tcp_peers: Arc<Mutex<HashMap<SocketAddr, (PeerTx, String)>>>,
     pm: PeerMap,
     tx: Sender,
     relay_servers: Arc<RelayServers>,
@@ -104,19 +114,28 @@ enum LoopFailure {
 impl RendezvousServer {
     #[tokio::main(flavor = "multi_thread")]
     pub async fn start(port: i32, serial: i32, key: &str, rmem: usize) -> ResultType<()> {
+        if !(3..=i32::from(u16::MAX) - 2).contains(&port) {
+            bail!("Invalid rendezvous port: {}", port);
+        }
         let (key, sk) = Self::get_server_sk(key);
         let nat_port = port - 1;
         let ws_port = port + 2;
         let pm = PeerMap::new().await?;
         log::info!("serial={}", serial);
-        let web_port: i32 = get_arg("web-port").parse().unwrap_or(0);
+        let web_port = get_arg_or("web-port", "0".to_owned());
+        let web_port = web_port.parse::<u16>().unwrap_or_else(|_| {
+            log::error!("web admin disabled: invalid port {}", web_port);
+            0
+        });
         if web_port > 0 {
             let password = std::env::var("WEB_ADMIN_PASSWORD").unwrap_or_default();
-            if password.is_empty() {
+            if [port, nat_port, ws_port].contains(&i32::from(web_port)) {
+                log::error!("web admin disabled: port {} reserved by hbbs", web_port);
+            } else if password.is_empty() {
                 log::warn!("web admin disabled: WEB_ADMIN_PASSWORD is empty");
             } else {
                 let web_dir = get_arg_or("web-dir", "./admin".to_owned());
-                crate::web::start(pm.clone(), web_port as u16, web_dir, password).await?;
+                crate::web::start(pm.clone(), web_port, web_dir, password).await?;
             }
         }
         let rendezvous_servers = get_servers(&get_arg("rendezvous-servers"), "rendezvous-servers");
@@ -143,7 +162,6 @@ impl RendezvousServer {
         };
         let mut rs = Self {
             tcp_punch: Arc::new(Mutex::new(HashMap::new())),
-            tcp_peers: Arc::new(Mutex::new(HashMap::new())),
             pm,
             tx: tx.clone(),
             relay_servers: Default::default(),
@@ -328,104 +346,108 @@ impl RendezvousServer {
         }
     }
 
-    // 处理客户端「更改 ID」: RegisterPk { old_id, id: 新ID, uuid, pk 空 }
-    // 校验 uuid 一致后把 peer 的 id 从 old_id 改成新 ID, 并回 RegisterPkResponse(OK)
-    #[inline]
-    async fn handle_change_id(
-        &mut self,
-        rk: &RegisterPk,
-        addr: SocketAddr,
-    ) -> (Option<RendezvousMessage>, register_pk_response::Result, String) {
-        let mk_res = |res: register_pk_response::Result| -> RendezvousMessage {
-            let mut msg_out = RendezvousMessage::new();
-            msg_out.set_register_pk_response(RegisterPkResponse {
-                result: res.into(),
-                ..Default::default()
-            });
-            msg_out
+    // 客户端更改 ID 时仅带 old_id、新 ID 和 uuid，不带公钥。
+    async fn handle_change_id(&self, rk: &RegisterPk) -> Result<LockPeer, register_pk_response::Result> {
+        let old_id = &rk.old_id;
+        let new_id = &rk.id;
+        let peer = self.pm.load_peer(old_id).await.map_err(|err| {
+            log::error!("load peer {} failed: {}", old_id, err);
+            SERVER_ERROR
+        })?.ok_or(UUID_MISMATCH)?;
+        let guid = {
+            let r = peer.read().await;
+            if r.uuid != rk.uuid {
+                return Err(UUID_MISMATCH);
+            }
+            r.guid.clone()
         };
-        let new_id = rk.id.clone();
-        let old_id = rk.old_id.clone();
-        let Some(peer) = self.pm.get(&old_id).await else {
-            log::warn!("change id: old id {} not found", old_id);
-            return (Some(mk_res(UUID_MISMATCH)), UUID_MISMATCH, new_id);
-        };
-        if peer.read().await.uuid != rk.uuid {
-            log::warn!("change id: uuid mismatch for {}", old_id);
-            return (Some(mk_res(UUID_MISMATCH)), UUID_MISMATCH, new_id);
-        }
         if new_id.len() < 6 {
-            return (
-                Some(mk_res(register_pk_response::Result::INVALID_ID_FORMAT)),
-                register_pk_response::Result::INVALID_ID_FORMAT,
-                new_id,
-            );
+            return Err(register_pk_response::Result::INVALID_ID_FORMAT);
         }
         if new_id != old_id {
-            if let Some(existing) = self.pm.get(&new_id).await {
-                if existing.read().await.uuid != rk.uuid {
-                    return (
-                        Some(mk_res(register_pk_response::Result::ID_EXISTS)),
-                        register_pk_response::Result::ID_EXISTS,
-                        new_id,
-                    );
+            if self.pm.load_peer(new_id).await.map_err(|_| SERVER_ERROR)?.is_some() {
+                return Err(register_pk_response::Result::ID_EXISTS);
+            }
+            match self.pm.db.rename_peer(&guid, old_id, new_id).await {
+                Ok(true) => self.pm.rename_in_memory(old_id, new_id).await,
+                Ok(false) => return Err(UUID_MISMATCH),
+                Err(err) => {
+                    log::error!("change id: {} -> {} failed: {}", old_id, new_id, err);
+                    return Err(SERVER_ERROR);
                 }
             }
-            if let Err(err) = self.pm.db.rename_peer(&old_id, &new_id).await {
-                log::warn!("change id: {} -> {} failed: {}", old_id, new_id, err);
-                return (
-                    Some(mk_res(register_pk_response::Result::SERVER_ERROR)),
-                    register_pk_response::Result::SERVER_ERROR,
-                    new_id,
-                );
-            }
-            self.pm.rename_in_memory(&old_id, &new_id).await;
-        }
-        {
-            let mut w = peer.write().await;
-            w.socket_addr = addr;
-            w.last_reg_time = Instant::now();
         }
         log::info!("peer id changed: {} -> {}", old_id, new_id);
-        (
-            Some(mk_res(register_pk_response::Result::OK)),
-            register_pk_response::Result::OK,
-            new_id,
-        )
+        Ok(peer)
     }
 
-    // RegisterPk 的共用逻辑(UDP/TCP 两条路径都走这里)。
-    // 返回 (应答消息, 结果码, peer id); 原版 UDP 分支对空 uuid/pk 不发应答, 这里用 None 表示。
-    #[inline]
+    fn register_response(result: register_pk_response::Result) -> RendezvousMessage {
+        let mut msg = RendezvousMessage::new();
+        msg.set_register_pk_response(RegisterPkResponse {
+            result: result.into(),
+            ..Default::default()
+        });
+        msg
+    }
+
+    // UDP 和 TCP 共用注册校验；只有落库成功后才发布地址和当前连接。
     async fn handle_register_pk(
-        &mut self,
+        &self,
         rk: RegisterPk,
         addr: SocketAddr,
-    ) -> (Option<RendezvousMessage>, register_pk_response::Result, String) {
-        let mk_res = |res: register_pk_response::Result| -> RendezvousMessage {
-            let mut msg_out = RendezvousMessage::new();
-            msg_out.set_register_pk_response(RegisterPkResponse {
-                result: res.into(),
-                ..Default::default()
-            });
-            msg_out
-        };
-        let id = rk.id.clone();
-        if rk.uuid.is_empty() || rk.pk.is_empty() {
-            // 客户端「更改 ID」: RegisterPk 带 old_id + 新 id + uuid, 但 pk 为空。
-            // 原版这里直接 return 不发应答, 客户端等不到 RegisterPkResponse 就报 Unknown error
-            if !rk.old_id.is_empty() && !rk.id.is_empty() && !rk.uuid.is_empty() {
-                return self.handle_change_id(&rk, addr).await;
-            }
-            return (None, register_pk_response::Result::OK, id);
+        registration: Option<&mut TcpRegistration>,
+    ) -> (Option<RendezvousMessage>, bool) {
+        let change_id = rk.pk.is_empty() && !rk.old_id.is_empty() && !rk.id.is_empty();
+        if rk.uuid.is_empty() || (rk.pk.is_empty() && !change_id) {
+            return (None, false);
         }
+        let _guard = self.pm.mutations.lock().await;
+        if let Some(reg) = registration.as_deref() {
+            if let Some(current) = &reg.id {
+                let expected = if change_id { &rk.old_id } else { &rk.id };
+                if current != expected || !self.check_tcp_peer(reg, addr, false).await {
+                    return (Some(Self::register_response(UUID_MISMATCH)), false);
+                }
+            }
+        }
+        let id = rk.id.clone();
+        let result = if change_id {
+            self.handle_change_id(&rk).await
+        } else {
+            self.register_peer_pk(rk, addr).await
+        };
+        match result {
+            Ok(peer) => {
+                let mut w = peer.write().await;
+                w.socket_addr = addr;
+                w.last_reg_time = Instant::now();
+                w.route = registration.map_or(PeerRoute::Udp, |reg| {
+                    log::info!("peer {} registered over tcp from {}", id, addr);
+                    reg.id = Some(id);
+                    PeerRoute::Tcp(reg.tx.clone())
+                });
+                (Some(Self::register_response(OK)), true)
+            }
+            Err(res) => (Some(Self::register_response(res)), false),
+        }
+    }
+
+    async fn register_peer_pk(
+        &self,
+        rk: RegisterPk,
+        addr: SocketAddr,
+    ) -> Result<LockPeer, register_pk_response::Result> {
+        let id = rk.id;
         let ip = addr.ip().to_string();
         if id.len() < 6 {
-            return (Some(mk_res(UUID_MISMATCH)), UUID_MISMATCH, id);
+            return Err(UUID_MISMATCH);
         } else if !self.check_ip_blocker(&ip, &id).await {
-            return (Some(mk_res(TOO_FREQUENT)), TOO_FREQUENT, id);
+            return Err(TOO_FREQUENT);
         }
-        let peer = self.pm.get_or(&id).await;
+        let peer = self.pm.load_peer(&id).await.map_err(|err| {
+            log::error!("load peer {} failed: {}", id, err);
+            SERVER_ERROR
+        })?.unwrap_or_default();
         let (changed, ip_changed) = {
             let pr = peer.read().await;
             if pr.uuid.is_empty() {
@@ -442,7 +464,7 @@ impl RendezvousServer {
                             pr.pk,
                         );
                         drop(pr);
-                        return (Some(mk_res(UUID_MISMATCH)), UUID_MISMATCH, id);
+                        return Err(UUID_MISMATCH);
                     }
                 } else {
                     log::warn!(
@@ -452,7 +474,7 @@ impl RendezvousServer {
                         pr.uuid
                     );
                     drop(pr);
-                    return (Some(mk_res(UUID_MISMATCH)), UUID_MISMATCH, id);
+                    return Err(UUID_MISMATCH);
                 }
                 let ip_changed = pr.info.ip != ip;
                 (
@@ -465,7 +487,7 @@ impl RendezvousServer {
         if req_pk.1.elapsed().as_secs() > 6 {
             req_pk.0 = 0;
         } else if req_pk.0 > 2 {
-            return (Some(mk_res(TOO_FREQUENT)), TOO_FREQUENT, id);
+            return Err(TOO_FREQUENT);
         }
         req_pk.0 += 1;
         req_pk.1 = Instant::now();
@@ -490,18 +512,12 @@ impl RendezvousServer {
             }
         }
         if changed {
-            self.pm
-                .update_pk(id.clone(), peer.clone(), addr, rk.uuid, rk.pk, ip)
-                .await;
+            self.pm.update_pk(&id, &peer, rk.uuid, rk.pk, ip).await.map_err(|err| {
+                log::error!("update_pk {} failed: {}", id, err);
+                SERVER_ERROR
+            })?;
         }
-        {
-            // 原版只有 UDP 的 RegisterPeer 心跳才会刷新这个时间; TCP 注册模式下没有心跳,
-            // 所以每次 RegisterPk 都刷新一次, 否则 30 秒后就被判离线。
-            let mut w = peer.write().await;
-            w.socket_addr = addr;
-            w.last_reg_time = Instant::now();
-        }
-        (Some(mk_res(register_pk_response::Result::OK)), register_pk_response::Result::OK, id)
+        Ok(peer)
     }
 
     #[inline]
@@ -531,7 +547,7 @@ impl RendezvousServer {
                     }
                 }
                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
-                    let (msg_out, _, _) = self.handle_register_pk(rk, addr).await;
+                    let (msg_out, _) = self.handle_register_pk(rk, addr, None).await;
                     if let Some(msg_out) = msg_out {
                         socket.send(&msg_out, addr).await?;
                     }
@@ -593,11 +609,11 @@ impl RendezvousServer {
         ws: bool,
         encrypt: &EncryptState,
         ephemeral_sk: &mut Option<box_::SecretKey>,
-        peer_tx: &PeerTx,
-    ) -> bool {
+        registration: Option<&mut TcpRegistration>,
+    ) -> FrameStatus {
         let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) else {
             log::warn!("unparsable message from {} ({} bytes)", addr, bytes.len());
-            return false;
+            return FrameStatus::Close;
         };
         {
             match msg_in.union {
@@ -605,11 +621,11 @@ impl RendezvousServer {
                 // 公钥封给我们临时公钥的对称密钥。我们主动发 KeyExchange 后才会走到这里。
                 Some(rendezvous_message::Union::KeyExchange(ex)) => {
                     if ex.keys.len() != 2 {
-                        return false;
+                        return FrameStatus::Close;
                     }
                     let Some(sk) = ephemeral_sk.take() else {
                         // 没有进行中的握手(重复包/乱序), 不致命, 忽略
-                        return true;
+                        return FrameStatus::Ignored;
                     };
                     match Encrypt::decode(&ex.keys[1], &ex.keys[0], &sk) {
                         Ok(key) => {
@@ -618,10 +634,10 @@ impl RendezvousServer {
                         }
                         Err(err) => {
                             log::warn!("secure_tcp: key exchange failed from {}: {}", addr, err);
-                            return false;
+                            return FrameStatus::Close;
                         }
                     }
-                    return true;
+                    return FrameStatus::Valid;
                 }
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
                     // there maybe several attempt, so sink can be none
@@ -632,7 +648,7 @@ impl RendezvousServer {
                             .insert(try_into_v4(addr), (sink, encrypt.clone()));
                     }
                     allow_err!(self.handle_tcp_punch_hole_request(addr, ph, key, ws).await);
-                    return true;
+                    return FrameStatus::Valid;
                 }
                 Some(rendezvous_message::Union::RequestRelay(mut rf)) => {
                     // there maybe several attempt, so sink can be none
@@ -644,12 +660,13 @@ impl RendezvousServer {
                     }
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
                         let mut msg_out = RendezvousMessage::new();
+                        let id = rf.id.clone();
                         rf.socket_addr = AddrMangle::encode(addr).into();
                         msg_out.set_request_relay(rf);
                         let peer_addr = peer.read().await.socket_addr;
-                        allow_err!(self.send_to_peer(msg_out, peer_addr).await);
+                        allow_err!(self.send_to_peer(msg_out, &id, peer_addr).await);
                     }
-                    return true;
+                    return FrameStatus::Valid;
                 }
                 Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
                     let addr_b = AddrMangle::decode(&rr.socket_addr);
@@ -690,30 +707,33 @@ impl RendezvousServer {
                         res.cu = MessageField::from_option(Some(cu));
                     }
                     msg_out.set_test_nat_response(res);
-                    Self::send_to_sink(sink, msg_out, encrypt).await;
+                    allow_err!(Self::send_to_sink(sink, msg_out, encrypt).await);
                 }
                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
-                    // TCP 上同样受理注册(原版只有 UDP 才处理, TCP 直接回 NOT_SUPPORT,
-                    // 导致 UDP 被阻断的客户端永远无法注册)
-                    let (msg_out, res, id) = self.handle_register_pk(rk, addr).await;
-                    if !ws && res == register_pk_response::Result::OK && !id.is_empty() {
-                        self.tcp_peers
-                            .lock()
-                            .await
-                            .insert(try_into_v4(addr), (peer_tx.clone(), id.clone()));
-                        log::info!("peer {} registered over tcp from {}", id, addr);
+                    let Some(reg) = registration else {
+                        // WS 只处理打洞和中继，没有注册通道。
+                        let msg = Self::register_response(register_pk_response::Result::NOT_SUPPORT);
+                        allow_err!(Self::send_to_sink(sink, msg, encrypt).await);
+                        return FrameStatus::Close;
+                    };
+                    if sink.is_none() {
+                        return FrameStatus::Close;
                     }
+                    let (msg_out, accepted) = self.handle_register_pk(rk, addr, Some(reg)).await;
                     if let Some(msg_out) = msg_out {
-                        Self::send_to_sink(sink, msg_out, encrypt).await;
+                        if let Err(err) = Self::send_to_sink(sink, msg_out, encrypt).await {
+                            log::warn!("register response to {} failed: {}", addr, err);
+                            return FrameStatus::Close;
+                        }
                     }
-                    return true;
+                    return if accepted { FrameStatus::Valid } else { FrameStatus::Ignored };
                 }
                 _ => {
                     log::warn!("unhandled message from {} ({} bytes)", addr, bytes.len());
                 }
             }
         }
-        false
+        FrameStatus::Close
     }
 
     #[inline]
@@ -733,6 +753,7 @@ impl RendezvousServer {
             } && !ip.is_loopback();
             let request_pk = old.pk.is_empty() || ip_change;
             if !request_pk {
+                old.route = PeerRoute::Udp;
                 old.socket_addr = socket_addr;
                 old.last_reg_time = Instant::now();
             }
@@ -889,11 +910,11 @@ impl RendezvousServer {
         // because punch hole won't work if in the same intranet,
         // all routers will drop such self-connections.
         if let Some(peer) = self.pm.get(&id).await {
-            let (elapsed, peer_addr) = {
+            let (online, peer_addr) = {
                 let r = peer.read().await;
-                (r.last_reg_time.elapsed().as_millis() as i64, r.socket_addr)
+                (r.is_online(), r.socket_addr)
             };
-            if elapsed >= REG_TIMEOUT {
+            if !online {
                 allow_err!(
                     self.pm
                         .db
@@ -973,7 +994,7 @@ impl RendezvousServer {
             allow_err!(
                 self.pm
                     .db
-                    .add_conn_log(&log_from_ip, &id, &conn_type, "ok")
+                    .add_conn_log(&log_from_ip, &id, &conn_type, "requested")
                     .await
             );
             Ok((msg_out, Some(peer_addr)))
@@ -1002,11 +1023,11 @@ impl RendezvousServer {
         let mut states = BytesMut::zeroed((peers.len() + 7) / 8);
         for (i, peer_id) in peers.iter().enumerate() {
             if let Some(peer) = self.pm.get_in_memory(peer_id).await {
-                let elapsed = peer.read().await.last_reg_time.elapsed().as_millis() as i64;
+                let online = peer.read().await.is_online();
                 // bytes index from left to right
                 let states_idx = i / 8;
                 let bit_idx = 7 - i % 8;
-                if elapsed < REG_TIMEOUT {
+                if online {
                     states[states_idx] |= 0x01 << bit_idx;
                 }
             }
@@ -1027,7 +1048,7 @@ impl RendezvousServer {
         let stashed = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
         let (mut sink, encrypt) = Self::unstash(stashed);
         tokio::spawn(async move {
-            Self::send_to_sink(&mut sink, msg, &encrypt).await;
+            allow_err!(Self::send_to_sink(&mut sink, msg, &encrypt).await);
         });
     }
 
@@ -1040,37 +1061,30 @@ impl RendezvousServer {
     }
 
     #[inline]
-    async fn send_to_sink(sink: &mut Option<Sink>, msg: RendezvousMessage, encrypt: &EncryptState) {
-        if let Some(sink) = sink.as_mut() {
-            if let Ok(mut bytes) = msg.write_to_bytes() {
-                if let Some(enc) = encrypt.lock().await.as_mut() {
-                    bytes = enc.enc(&bytes);
-                }
-                match sink {
-                    Sink::TcpStream(s) => {
-                        allow_err!(s.send(Bytes::from(bytes)).await);
-                    }
-                    Sink::Ws(ws) => {
-                        allow_err!(ws.send(tungstenite::Message::Binary(bytes)).await);
-                    }
-                }
-            }
+    async fn send_to_sink(
+        sink: &mut Option<Sink>,
+        msg: RendezvousMessage,
+        encrypt: &EncryptState,
+    ) -> ResultType<()> {
+        let mut bytes = msg.write_to_bytes()?;
+        if let Some(enc) = encrypt.lock().await.as_mut() {
+            bytes = enc.enc(&bytes);
         }
+        Self::send_bytes(sink, bytes).await
     }
 
-    // 空帧保活: 客户端收到空帧会原样回一个空帧; Encrypt::dec 对 len<=1 直接放行, 不需要加密
-    #[inline]
-    async fn send_empty_to_sink(sink: &mut Option<Sink>) {
-        if let Some(sink) = sink.as_mut() {
-            match sink {
-                Sink::TcpStream(s) => {
-                    allow_err!(s.send(Bytes::new()).await);
-                }
-                Sink::Ws(ws) => {
-                    allow_err!(ws.send(tungstenite::Message::Binary(Vec::new())).await);
-                }
+    // 空帧保活不经过加密；写超时后不能继续复用已经写了一部分的帧。
+    async fn send_bytes(sink: &mut Option<Sink>, bytes: Vec<u8>) -> ResultType<()> {
+        match sink.as_mut() {
+            Some(Sink::TcpStream(s)) => {
+                tokio::time::timeout(WRITE_TIMEOUT, s.send(Bytes::from(bytes))).await??;
             }
+            Some(Sink::Ws(ws)) => {
+                tokio::time::timeout(WRITE_TIMEOUT, ws.send(tungstenite::Message::Binary(bytes))).await??;
+            }
+            None => bail!("missing TCP/WS sink"),
         }
+        Ok(())
     }
 
     #[inline]
@@ -1081,41 +1095,43 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         let stashed = self.tcp_punch.lock().await.remove(&try_into_v4(addr));
         let (mut sink, encrypt) = Self::unstash(stashed);
-        Self::send_to_sink(&mut sink, msg, &encrypt).await;
+        Self::send_to_sink(&mut sink, msg, &encrypt).await
+    }
+
+    // 登记地址与下发通道必须来自同一台设备，过期 TCP 地址不能当成 UDP 目标。
+    async fn send_to_peer(&self, msg: RendezvousMessage, id: &str, addr: SocketAddr) -> ResultType<()> {
+        let Some(peer) = self.pm.get_in_memory(id).await else {
+            bail!("peer {} no longer registered", id);
+        };
+        let r = peer.read().await;
+        if r.socket_addr != addr || !r.is_online() {
+            bail!("peer {} offline or address changed", id);
+        }
+        if let PeerRoute::Tcp(tx) = &r.route {
+            tx.send(msg)?;
+        } else {
+            self.tx.send(Data::Msg(msg.into(), addr))?;
+        }
         Ok(())
     }
 
-    // 给某个节点发信令消息: 它是 TCP 注册在线的话走它的 TCP 通道, 否则退回原来的 UDP 路径
-    #[inline]
-    async fn send_to_peer(&mut self, msg: RendezvousMessage, addr: SocketAddr) -> ResultType<()> {
-        let tx = self
-            .tcp_peers
-            .lock()
-            .await
-            .get(&try_into_v4(addr))
-            .map(|x| x.0.clone());
-        if let Some(tx) = tx {
-            let _ = tx.send(msg);
-            return Ok(());
+    async fn check_tcp_peer(&self, reg: &TcpRegistration, addr: SocketAddr, renew: bool) -> bool {
+        let Some(id) = &reg.id else { return true };
+        let Some(peer) = self.pm.get_in_memory(id).await else { return false };
+        let mut w = peer.write().await;
+        if !w.owns_tcp(addr, &reg.tx) {
+            return false;
         }
-        self.tx.send(Data::Msg(msg.into(), addr))?;
-        Ok(())
+        if renew {
+            w.last_reg_time = Instant::now();
+        }
+        true
     }
 
-    // 刷新 TCP 注册节点的心跳时间(连接还挂着就视为在线)
-    #[inline]
-    async fn refresh_tcp_peer(&mut self, addr: SocketAddr) {
-        let id = self
-            .tcp_peers
-            .lock()
-            .await
-            .get(&try_into_v4(addr))
-            .map(|x| x.1.clone());
-        if let Some(id) = id {
-            if let Some(peer) = self.pm.get_in_memory(&id).await {
-                peer.write().await.last_reg_time = Instant::now();
-            }
-        }
+    async fn disconnect_tcp_peer(&self, reg: &TcpRegistration, addr: SocketAddr) {
+        let Some(id) = &reg.id else { return };
+        let Some(peer) = self.pm.get_in_memory(id).await else { return };
+        peer.write().await.disconnect_tcp(addr, &reg.tx);
     }
 
     #[inline]
@@ -1126,9 +1142,10 @@ impl RendezvousServer {
         key: &str,
         ws: bool,
     ) -> ResultType<()> {
+        let id = ph.id.clone();
         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, ws).await?;
         if let Some(to_addr) = to_addr {
-            self.send_to_peer(msg, to_addr).await?;
+            self.send_to_peer(msg, &id, to_addr).await?;
         } else {
             self.send_to_tcp_sync(msg, addr).await?;
         }
@@ -1142,9 +1159,13 @@ impl RendezvousServer {
         ph: PunchHoleRequest,
         key: &str,
     ) -> ResultType<()> {
+        let id = ph.id.clone();
         let (msg, to_addr) = self.handle_punch_hole_request(addr, ph, key, false).await?;
-        let to_addr = to_addr.unwrap_or(addr);
-        self.send_to_peer(msg, to_addr).await?;
+        if let Some(to_addr) = to_addr {
+            self.send_to_peer(msg, &id, to_addr).await?;
+        } else {
+            self.tx.send(Data::Msg(msg.into(), addr))?;
+        }
         Ok(())
     }
 
@@ -1439,22 +1460,12 @@ impl RendezvousServer {
             sink = Some(Sink::Ws(a));
             let encrypt: EncryptState = Arc::new(Mutex::new(None));
             let mut ephemeral_sk: Option<box_::SecretKey> = None;
-            let (peer_tx, _peer_rx) = mpsc::unbounded_channel::<RendezvousMessage>();
             while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
                 if let tungstenite::Message::Binary(bytes) = msg {
-                    if !self
-                        .handle_tcp(
-                            &bytes,
-                            &mut sink,
-                            addr,
-                            key,
-                            ws,
-                            &encrypt,
-                            &mut ephemeral_sk,
-                            &peer_tx,
-                        )
-                        .await
-                    {
+                    let status = self.handle_tcp(
+                        &bytes, &mut sink, addr, key, ws, &encrypt, &mut ephemeral_sk, None,
+                    ).await;
+                    if matches!(status, FrameStatus::Close) {
                         break;
                     }
                 }
@@ -1481,62 +1492,68 @@ impl RendezvousServer {
                     keys: vec![Bytes::from(signed)],
                     ..Default::default()
                 });
-                Self::send_to_sink(&mut sink, msg_out, &encrypt).await;
+                Self::send_to_sink(&mut sink, msg_out, &encrypt).await?;
                 ephemeral_sk = Some(our_sk);
             }
-            let (peer_tx, mut peer_rx) = mpsc::unbounded_channel::<RendezvousMessage>();
-            let mut keepalive = interval(Duration::from_secs(10));
-            loop {
+            let (tx, mut peer_rx) = mpsc::unbounded_channel::<RendezvousMessage>();
+            let mut reg = TcpRegistration { tx, id: None };
+            let period = Duration::from_secs(10);
+            let mut keepalive = tokio::time::interval_at(TokioInstant::now() + period, period);
+            let read_timeout = Duration::from_millis(REG_TIMEOUT);
+            let mut deadline = TokioInstant::now() + read_timeout;
+            while TokioInstant::now() < deadline {
                 tokio::select! {
-                    res = timeout(30_000, b.next()) => {
-                        match res {
-                            Ok(Some(Ok(mut bytes))) => {
-                                {
-                                    let mut enc = encrypt.lock().await;
-                                    if let Some(enc) = enc.as_mut() {
-                                        if enc.dec(&mut bytes).is_err() {
-                                            log::warn!("secure_tcp: decrypt failed from {}", addr);
-                                            break;
-                                        }
-                                    }
-                                }
-                                if bytes.is_empty() {
-                                    // 客户端回的空帧(保活), 刷新在线时间
-                                    self.refresh_tcp_peer(addr).await;
-                                    continue;
-                                }
-                                if !self
-                                    .handle_tcp(
-                                        &bytes,
-                                        &mut sink,
-                                        addr,
-                                        key,
-                                        ws,
-                                        &encrypt,
-                                        &mut ephemeral_sk,
-                                        &peer_tx,
-                                    )
-                                    .await
-                                {
-                                    break;
-                                }
+                    _ = sleep_until(deadline) => break,
+                    res = b.next() => {
+                        let Some(Ok(mut bytes)) = res else { break };
+                        let received = TokioInstant::now();
+                        if received >= deadline || !self.check_tcp_peer(&reg, addr, false).await {
+                            break;
+                        }
+                        if let Some(enc) = encrypt.lock().await.as_mut() {
+                            if enc.dec(&mut bytes).is_err() {
+                                log::warn!("secure_tcp: decrypt failed from {}", addr);
+                                break;
                             }
-                            _ => break,
+                        }
+                        if !bytes.is_empty() {
+                            match self.handle_tcp(
+                                &bytes, &mut sink, addr, key, ws, &encrypt,
+                                &mut ephemeral_sk, Some(&mut reg),
+                            ).await {
+                                FrameStatus::Close => break,
+                                FrameStatus::Ignored => continue,
+                                FrameStatus::Valid => {}
+                            }
+                        }
+                        // 客户端回的空帧和有效消息才续期，主动写入不影响接收期限。
+                        deadline = received + read_timeout;
+                        if !self.check_tcp_peer(&reg, addr, true).await {
+                            break;
                         }
                     }
                     Some(msg) = peer_rx.recv() => {
-                        Self::send_to_sink(&mut sink, msg, &encrypt).await;
+                        if !self.check_tcp_peer(&reg, addr, false).await {
+                            break;
+                        }
+                        if let Err(err) = Self::send_to_sink(&mut sink, msg, &encrypt).await {
+                            log::warn!("send to {} failed: {}", addr, err);
+                            break;
+                        }
                     }
-                    _ = keepalive.tick() => {
-                        if self.tcp_peers.lock().await.contains_key(&try_into_v4(addr)) {
-                            self.refresh_tcp_peer(addr).await;
-                            Self::send_empty_to_sink(&mut sink).await;
+                    _ = keepalive.tick(), if reg.id.is_some() => {
+                        if !self.check_tcp_peer(&reg, addr, false).await {
+                            break;
+                        }
+                        if let Err(err) = Self::send_bytes(&mut sink, Vec::new()).await {
+                            log::warn!("keepalive to {} failed: {}", addr, err);
+                            break;
                         }
                     }
                 }
             }
+            self.disconnect_tcp_peer(&reg, addr).await;
         }
-        self.tcp_peers.lock().await.remove(&try_into_v4(addr));
         if sink.is_none() {
             self.tcp_punch.lock().await.remove(&try_into_v4(addr));
         }

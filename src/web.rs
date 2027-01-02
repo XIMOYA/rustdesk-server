@@ -1,7 +1,7 @@
 // src/web.rs
 // 管理页后端：/api/* JSON 接口 + admin-ui 构建产物的静态托管
 // 启动方式：hbbs --web-port=21114 --web-dir=./admin（密码走环境变量 WEB_ADMIN_PASSWORD）
-use crate::peer::PeerMap;
+use crate::{database::PeerChange, peer::PeerMap};
 use axum::{
     extract::{OriginalUri, Path},
     handler::Handler,
@@ -21,8 +21,6 @@ use std::{
     time::Instant,
 };
 
-// 和 rendezvous_server.rs 里的 REG_TIMEOUT 保持一致
-const ONLINE_WINDOW_MS: i64 = 30_000;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct WebState {
@@ -65,6 +63,15 @@ fn unauthorized() -> (StatusCode, Json<Value>) {
         StatusCode::UNAUTHORIZED,
         Json(json!({ "error": "未登录或登录已过期" })),
     )
+}
+
+fn bad_request(message: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+}
+
+fn db_error(err: impl std::fmt::Display) -> Response {
+    log::error!("web database error: {}", err);
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "数据库读写失败，请稍后重试" }))).into_response()
 }
 
 #[derive(Deserialize)]
@@ -194,9 +201,10 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
 async fn token_user(
     st: &WebState,
     headers: &HeaderMap,
-) -> Option<(Vec<u8>, String, String, String, String, i64, i64)> {
-    let token = bearer(headers)?;
-    st.pm.db.get_user_by_token(&token).await.ok().flatten()
+) -> Result<(Vec<u8>, String, String, String, String, i64, i64), Response> {
+    let token = bearer(headers).ok_or_else(|| unauthorized().into_response())?;
+    st.pm.db.get_user_by_token(&token).await.map_err(db_error)?
+        .ok_or_else(|| unauthorized().into_response())
 }
 
 // ::ffff:1.2.3.4 -> 1.2.3.4
@@ -216,12 +224,14 @@ fn info_ip(info: &str) -> String {
 }
 
 async fn peers(Extension(st): Extension<Arc<WebState>>, headers: HeaderMap) -> impl IntoResponse {
-    if !is_authed(&st, &headers) && token_user(&st, &headers).await.is_none() {
-        return unauthorized().into_response();
+    if !is_authed(&st, &headers) {
+        if let Err(res) = token_user(&st, &headers).await {
+            return res;
+        }
     }
-    let mut mem: HashMap<String, (i64, SocketAddr, String)> = HashMap::new();
-    for (id, addr, ms, ip) in st.pm.list_in_memory().await {
-        mem.insert(id, (ms, addr, ip));
+    let mut mem = HashMap::new();
+    for (id, addr, ms, ip, online) in st.pm.list_in_memory().await {
+        mem.insert(id, (ms, addr, ip, online));
     }
     let mut dinfo: HashMap<String, (String, String, String, String)> = HashMap::new();
     for (pid, hostname, os, username, version) in
@@ -240,8 +250,8 @@ async fn peers(Extension(st): Extension<Arc<WebState>>, headers: HeaderMap) -> i
     let mut out = Vec::new();
     for (id, note, created_at, info) in st.pm.db.list_peers().await.unwrap_or_default() {
         let (online, last_seen_secs, addr, ip) = match mem.get(&id) {
-            Some((ms, addr, ip)) => (
-                *ms < ONLINE_WINDOW_MS,
+            Some((ms, addr, ip, online)) => (
+                *online,
                 Some(*ms / 1000),
                 Some(addr.to_string()),
                 clean_ip(ip),
@@ -338,13 +348,9 @@ async fn set_note(
         )
             .into_response();
     }
-    match st.pm.db.set_peer_note(&id, &req.note).await {
-        Ok(_) => Json(json!({ "ok": true })).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+    match apply_peer_change(&st, &[id], PeerChange::Note(&req.note)).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(res) => res,
     }
 }
 
@@ -356,15 +362,10 @@ async fn delete_peer(
     if !is_authed(&st, &headers) {
         return unauthorized().into_response();
     }
-    if let Err(err) = st.pm.db.delete_peer(&id).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response();
+    match apply_peer_change(&st, &[id], PeerChange::Delete).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(res) => res,
     }
-    st.pm.remove_in_memory(&id).await;
-    Json(json!({ "ok": true })).into_response()
 }
 
 // 静态资源（admin-ui 的 dist），axum 0.5 的 fallback 要求 Error=Infallible，
@@ -435,6 +436,20 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         i += 2;
     }
     Some(out)
+}
+
+fn parse_guid(s: &str) -> Option<Vec<u8>> {
+    if s.len() != 32 {
+        return None;
+    }
+    unhex(s).filter(|guid| guid.len() == 16)
+}
+
+fn parse_device_group(s: &str) -> Result<Option<Vec<u8>>, Response> {
+    if s.is_empty() {
+        return Ok(None);
+    }
+    parse_guid(s).map(Some).ok_or_else(|| bad_request("设备组 GUID 不合法"))
 }
 
 async fn audit(st: &WebState, action: &str, detail: &str) {
@@ -555,36 +570,41 @@ async fn peer_set_group(
     if !is_authed(&st, &headers) {
         return unauthorized().into_response();
     }
-    let g = if req.group.trim().is_empty() {
-        None
-    } else {
-        match unhex(&req.group) {
-            Some(g) => Some(g),
-            None => {
-                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "guid 不合法" })))
-                    .into_response()
-            }
-        }
+    let group = match parse_device_group(&req.group) {
+        Ok(group) => group,
+        Err(res) => return res,
     };
-    match st.pm.db.set_peer_group(&id, g.as_deref()).await {
-        Ok(_) => {
-            audit(&st, "peer.group", &format!("{} -> {}", id, req.group)).await;
-            Json(json!({ "ok": true })).into_response()
-        }
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+    let change = PeerChange::Group(group.as_deref());
+    if let Err(res) = apply_peer_change(&st, std::slice::from_ref(&id), change).await {
+        return res;
     }
+    audit(&st, "peer.group", &format!("{} -> {}", id, req.group)).await;
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn apply_peer_change(
+    st: &WebState,
+    ids: &[String],
+    change: PeerChange<'_>,
+) -> Result<(), Response> {
+    let deleting = matches!(change, PeerChange::Delete);
+    let _guard = if deleting { Some(st.pm.mutations.lock().await) } else { None };
+    if !st.pm.db.change_peers(ids, change).await.map_err(db_error)? {
+        return Err(bad_request("设备或设备组不存在，请刷新后重试"));
+    }
+    if deleting {
+        for id in ids {
+            st.pm.remove_in_memory(id).await;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
 struct BatchReq {
     action: String,
     ids: Vec<String>,
-    #[serde(default)]
-    value: String,
+    value: Option<String>,
 }
 
 async fn batch(
@@ -596,42 +616,37 @@ async fn batch(
         return unauthorized().into_response();
     }
     if req.ids.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "没有选中设备" }))).into_response();
+        return bad_request("没有选中设备");
     }
-    match req.action.as_str() {
-        "delete" => {
-            let mut n = 0;
-            for id in &req.ids {
-                if st.pm.db.delete_peer(id).await.is_ok() {
-                    st.pm.remove_in_memory(id).await;
-                    n += 1;
-                }
+    let mut ids = HashSet::new();
+    if req.ids.iter().any(|id| id.trim().is_empty() || !ids.insert(id)) {
+        return bad_request("设备 ID 不能为空或重复");
+    }
+    let group;
+    let change = match (req.action.as_str(), req.value.as_deref()) {
+        ("delete", _) => PeerChange::Delete,
+        ("note", Some(value)) => {
+            let note = value.trim();
+            if note.chars().count() > 300 {
+                return bad_request("备注最长 300 字");
             }
-            audit(&st, "peer.batch_delete", &format!("{} 台设备", n)).await;
-            Json(json!({ "ok": true, "count": n })).into_response()
+            PeerChange::Note(note)
         }
-        "note" => {
-            let note = req.value.trim();
-            for id in &req.ids {
-                let _ = st.pm.db.set_peer_note(id, note).await;
-            }
-            audit(&st, "peer.batch_note", &format!("{} 台设备", req.ids.len())).await;
-            Json(json!({ "ok": true })).into_response()
-        }
-        "group" => {
-            let g = if req.value.trim().is_empty() {
-                None
-            } else {
-                unhex(&req.value)
+        ("group", Some(value)) => {
+            group = match parse_device_group(value) {
+                Ok(g) => g,
+                Err(res) => return res,
             };
-            for id in &req.ids {
-                let _ = st.pm.db.set_peer_group(id, g.as_deref()).await;
-            }
-            audit(&st, "peer.batch_group", &format!("{} 台设备", req.ids.len())).await;
-            Json(json!({ "ok": true })).into_response()
+            PeerChange::Group(group.as_deref())
         }
-        _ => (StatusCode::BAD_REQUEST, Json(json!({ "error": "unknown action" }))).into_response(),
+        _ => return bad_request("批量操作或参数不合法"),
+    };
+    if let Err(res) = apply_peer_change(&st, &req.ids, change).await {
+        return res;
     }
+    let n = req.ids.len();
+    audit(&st, &format!("peer.batch_{}", req.action), &format!("{} 台设备", n)).await;
+    Json(json!({ "ok": true, "count": n })).into_response()
 }
 
 async fn conn_logs(
@@ -688,11 +703,11 @@ async fn current_user(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     match token_user(&st, &headers).await {
-        Some((_, username, display_name, email, note, is_admin, status)) => {
+        Ok((_, username, display_name, email, note, is_admin, status)) => {
             Json(user_payload(&username, &display_name, &email, &note, is_admin != 0, status))
                 .into_response()
         }
-        None => unauthorized().into_response(),
+        Err(res) => res,
     }
 }
 
@@ -717,8 +732,8 @@ async fn heartbeat(
         .get("modified_at")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
-    if let Ok(Some((opts, ts))) = st.pm.db.get_strategy().await {
-        if ts != client_ts {
+    match st.pm.db.get_strategy().await {
+        Ok(Some((opts, ts))) if ts != client_ts => {
             let parsed: Value = serde_json::from_str(&opts).unwrap_or_else(|_| json!({}));
             return Json(json!({
                 "strategy": { "config_options": parsed, "extra": {} },
@@ -726,6 +741,8 @@ async fn heartbeat(
             }))
             .into_response();
         }
+        Err(err) => return db_error(err),
+        _ => {}
     }
     Json(json!({})).into_response()
 }
@@ -786,17 +803,15 @@ async fn ab_get(
     Extension(st): Extension<Arc<WebState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let Some((guid, ..)) = token_user(&st, &headers).await else {
-        return unauthorized().into_response();
+    let (guid, ..) = match token_user(&st, &headers).await {
+        Ok(user) => user,
+        Err(res) => return res,
     };
-    let (data, updated_at) = st
-        .pm
-        .db
-        .get_address_book(&guid)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let (data, updated_at) = match st.pm.db.get_address_book(&guid).await {
+        Ok(Some(book)) => book,
+        Ok(None) => Default::default(),
+        Err(err) => return db_error(err),
+    };
     Json(json!({ "data": data, "updated_at": updated_at, "licensed_devices": 0 })).into_response()
 }
 
@@ -810,14 +825,17 @@ async fn ab_post(
     headers: HeaderMap,
     Json(req): Json<AbReq>,
 ) -> impl IntoResponse {
-    let Some((guid, ..)) = token_user(&st, &headers).await else {
-        return unauthorized().into_response();
+    let (guid, ..) = match token_user(&st, &headers).await {
+        Ok(user) => user,
+        Err(res) => return res,
     };
     if serde_json::from_str::<Value>(&req.data).is_err() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "通讯录不是合法 JSON" })))
             .into_response();
     }
-    let _ = st.pm.db.set_address_book(&guid, &req.data).await;
+    if let Err(err) = st.pm.db.set_address_book(&guid, &req.data).await {
+        return db_error(err);
+    }
     Json(json!({ "ok": true })).into_response()
 }
 
@@ -825,8 +843,10 @@ async fn device_groups_accessible(
     Extension(st): Extension<Arc<WebState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if !is_authed(&st, &headers) && token_user(&st, &headers).await.is_none() {
-        return unauthorized().into_response();
+    if !is_authed(&st, &headers) {
+        if let Err(res) = token_user(&st, &headers).await {
+            return res;
+        }
     }
     let list: Vec<Value> = st
         .pm
@@ -848,8 +868,10 @@ async fn users(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let console = is_authed(&st, &headers);
-    if !console && token_user(&st, &headers).await.is_none() {
-        return unauthorized().into_response();
+    if !console {
+        if let Err(res) = token_user(&st, &headers).await {
+            return res;
+        }
     }
     let list = st.pm.db.list_users().await.unwrap_or_default();
     let console_list: Vec<Value> = list
@@ -1035,12 +1057,13 @@ async fn strategy_get(
     if !is_authed(&st, &headers) {
         return unauthorized().into_response();
     }
-    match st.pm.db.get_strategy().await.ok().flatten() {
-        Some((opts, ts)) => {
+    match st.pm.db.get_strategy().await {
+        Err(err) => db_error(err),
+        Ok(Some((opts, ts))) => {
             let v: Value = serde_json::from_str(&opts).unwrap_or_else(|_| json!({}));
             Json(json!({ "config_options": v, "updated_at": ts })).into_response()
         }
-        None => Json(json!({ "config_options": {}, "updated_at": 0 })).into_response(),
+        Ok(None) => Json(json!({ "config_options": {}, "updated_at": 0 })).into_response(),
     }
 }
 
@@ -1070,7 +1093,7 @@ async fn strategy_set(
         .unwrap_or(0);
     let opts = req.config_options.to_string();
     match st.pm.db.set_strategy(&opts, ts).await {
-        Ok(_) => {
+        Ok(ts) => {
             audit(&st, "strategy.set", &opts).await;
             Json(json!({ "ok": true, "updated_at": ts })).into_response()
         }
@@ -1170,9 +1193,18 @@ async fn user_groups(
     if !is_authed(&st, &headers) {
         return unauthorized().into_response();
     }
-    let groups = st.pm.db.list_user_groups().await.unwrap_or_default();
-    let members = st.pm.db.list_user_group_members().await.unwrap_or_default();
-    let access = st.pm.db.list_user_group_access().await.unwrap_or_default();
+    let groups = match st.pm.db.list_user_groups().await {
+        Ok(groups) => groups,
+        Err(err) => return db_error(err),
+    };
+    let members = match st.pm.db.list_user_group_members().await {
+        Ok(members) => members,
+        Err(err) => return db_error(err),
+    };
+    let access = match st.pm.db.list_user_group_access().await {
+        Ok(access) => access,
+        Err(err) => return db_error(err),
+    };
     let list: Vec<Value> = groups
         .into_iter()
         .map(|(guid, name, created_at)| {
@@ -1265,6 +1297,21 @@ async fn user_group_delete(
 }
 
 #[derive(Deserialize)]
+struct PermissionsReq {
+    users: Vec<String>,
+    groups: Vec<String>,
+}
+
+async fn user_group_permissions(
+    Extension(st): Extension<Arc<WebState>>,
+    Path(guid): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<PermissionsReq>,
+) -> Response {
+    save_user_group(&st, &headers, &guid, Some(req.users), Some(req.groups)).await
+}
+
+#[derive(Deserialize)]
 struct IdsReq {
     users: Vec<String>,
 }
@@ -1274,23 +1321,8 @@ async fn user_group_members(
     Path(guid): Path<String>,
     headers: HeaderMap,
     Json(req): Json<IdsReq>,
-) -> impl IntoResponse {
-    if !is_authed(&st, &headers) {
-        return unauthorized().into_response();
-    }
-    let Some(g) = unhex(&guid) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "guid 不合法" }))).into_response();
-    };
-    let users: Vec<Vec<u8>> = req.users.iter().filter_map(|x| unhex(x)).collect();
-    match st.pm.db.set_user_group_members(&g, &users).await {
-        Ok(_) => {
-            audit(&st, "user_group.members", &format!("{} ({} 人)", guid, users.len())).await;
-            Json(json!({ "ok": true })).into_response()
-        }
-        Err(err) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err.to_string() }))).into_response()
-        }
-    }
+) -> Response {
+    save_user_group(&st, &headers, &guid, Some(req.users), None).await
 }
 
 #[derive(Deserialize)]
@@ -1303,22 +1335,50 @@ async fn user_group_access(
     Path(guid): Path<String>,
     headers: HeaderMap,
     Json(req): Json<AccessReq>,
-) -> impl IntoResponse {
-    if !is_authed(&st, &headers) {
+) -> Response {
+    save_user_group(&st, &headers, &guid, None, Some(req.groups)).await
+}
+
+fn parse_guids(values: Vec<String>) -> Result<Vec<Vec<u8>>, ()> {
+    let mut seen = HashSet::new();
+    for value in values {
+        if !seen.insert(parse_guid(&value).ok_or(())?) {
+            return Err(());
+        }
+    }
+    Ok(seen.into_iter().collect())
+}
+
+async fn save_user_group(
+    st: &WebState,
+    headers: &HeaderMap,
+    guid: &str,
+    users: Option<Vec<String>>,
+    groups: Option<Vec<String>>,
+) -> Response {
+    if !is_authed(st, headers) {
         return unauthorized().into_response();
     }
-    let Some(g) = unhex(&guid) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "guid 不合法" }))).into_response();
+    let Some(g) = parse_guid(guid) else { return bad_request("用户组 GUID 不合法") };
+    let Ok(users) = users.map(parse_guids).transpose() else {
+        return bad_request("用户 GUID 不合法或重复");
     };
-    let dgs: Vec<Vec<u8>> = req.groups.iter().filter_map(|x| unhex(x)).collect();
-    match st.pm.db.set_user_group_access(&g, &dgs).await {
-        Ok(_) => {
-            audit(&st, "user_group.access", &format!("{} ({} 个设备组)", guid, dgs.len())).await;
+    let Ok(groups) = groups.map(parse_guids).transpose() else {
+        return bad_request("设备组 GUID 不合法或重复");
+    };
+    match st.pm.db.set_user_group_permissions(&g, users.as_deref(), groups.as_deref()).await {
+        Ok(true) => {
+            let (action, detail) = match (&users, &groups) {
+                (Some(u), Some(d)) => ("user_group.permissions", format!("{} ({} 人，{} 个设备组)", guid, u.len(), d.len())),
+                (Some(u), _) => ("user_group.members", format!("{} ({} 人)", guid, u.len())),
+                (_, Some(d)) => ("user_group.access", format!("{} ({} 个设备组)", guid, d.len())),
+                _ => return bad_request("未指定成员或授权"),
+            };
+            audit(st, action, &detail).await;
             Json(json!({ "ok": true })).into_response()
         }
-        Err(err) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err.to_string() }))).into_response()
-        }
+        Ok(false) => bad_request("用户组、用户或设备组不存在，请刷新后重试"),
+        Err(err) => db_error(err),
     }
 }
 
@@ -1560,11 +1620,15 @@ async fn smtp_state(
     if !is_authed(&st, &headers) {
         return unauthorized().into_response();
     }
-    let host = st.pm.db.get_setting("smtp_host").await.ok().flatten().unwrap_or_default();
-    let port = st.pm.db.get_setting("smtp_port").await.ok().flatten().unwrap_or_default();
-    let user = st.pm.db.get_setting("smtp_user").await.ok().flatten().unwrap_or_default();
-    let from = st.pm.db.get_setting("smtp_from").await.ok().flatten().unwrap_or_default();
-    let has_pass = !st.pm.db.get_setting("smtp_pass").await.ok().flatten().unwrap_or_default().is_empty();
+    let mut settings = match st.pm.db.smtp_settings().await {
+        Ok(settings) => settings,
+        Err(err) => return db_error(err),
+    };
+    let host = settings.remove("smtp_host").unwrap_or_default();
+    let port = settings.remove("smtp_port").unwrap_or_default();
+    let user = settings.remove("smtp_user").unwrap_or_default();
+    let from = settings.remove("smtp_from").unwrap_or_default();
+    let has_pass = !settings.remove("smtp_pass").unwrap_or_default().is_empty();
     Json(json!({ "host": host, "port": port, "user": user, "from": from, "has_pass": has_pass }))
         .into_response()
 }
@@ -1586,12 +1650,17 @@ async fn smtp_set(
     if !is_authed(&st, &headers) {
         return unauthorized().into_response();
     }
-    let _ = st.pm.db.set_setting("smtp_host", req.host.trim()).await;
-    let _ = st.pm.db.set_setting("smtp_port", req.port.trim()).await;
-    let _ = st.pm.db.set_setting("smtp_user", req.user.trim()).await;
-    let _ = st.pm.db.set_setting("smtp_from", req.from.trim()).await;
+    let mut values = vec![
+        ("smtp_host", req.host.trim()),
+        ("smtp_port", req.port.trim()),
+        ("smtp_user", req.user.trim()),
+        ("smtp_from", req.from.trim()),
+    ];
     if !req.password.is_empty() {
-        let _ = st.pm.db.set_setting("smtp_pass", &req.password).await;
+        values.push(("smtp_pass", req.password.as_str()));
+    }
+    if let Err(err) = st.pm.db.set_settings(&values).await {
+        return db_error(err);
     }
     audit(&st, "smtp.set", &req.host).await;
     Json(json!({ "ok": true })).into_response()
@@ -1610,17 +1679,26 @@ async fn smtp_test(
     if !is_authed(&st, &headers) {
         return unauthorized().into_response();
     }
-    let host = st.pm.db.get_setting("smtp_host").await.ok().flatten().unwrap_or_default();
-    let port: u16 = st.pm.db.get_setting("smtp_port").await.ok().flatten().unwrap_or_default().parse().unwrap_or(25);
-    let user = st.pm.db.get_setting("smtp_user").await.ok().flatten().unwrap_or_default();
-    let pass = st.pm.db.get_setting("smtp_pass").await.ok().flatten().unwrap_or_default();
-    let from = st.pm.db.get_setting("smtp_from").await.ok().flatten().unwrap_or_default();
+    let mut settings = match st.pm.db.smtp_settings().await {
+        Ok(settings) => settings,
+        Err(err) => return db_error(err),
+    };
+    let host = settings.remove("smtp_host").unwrap_or_default();
+    let port = settings.remove("smtp_port").unwrap_or_default().parse().unwrap_or(25);
+    let user = settings.remove("smtp_user").unwrap_or_default();
+    let pass = settings.remove("smtp_pass").unwrap_or_default();
+    let from = settings.remove("smtp_from").unwrap_or_default();
     if host.is_empty() || from.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "请先填写 SMTP 主机和发件人" }))).into_response();
     }
-    match smtp_send(&host, port, &user, &pass, &from, req.to.trim(), "RustDesk 管理台测试邮件", "这是一封来自 RustDesk 管理台的测试邮件。").await {
-        Ok(_) => Json(json!({ "ok": true })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    let send = smtp_send(
+        &host, port, &user, &pass, &from, req.to.trim(),
+        "RustDesk 管理台测试邮件", "这是一封来自 RustDesk 管理台的测试邮件。",
+    );
+    match tokio::time::timeout(std::time::Duration::from_secs(20), send).await {
+        Ok(Ok(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Err(e)) => bad_request(&e),
+        Err(_) => (StatusCode::GATEWAY_TIMEOUT, Json(json!({ "error": "SMTP 测试发信超时" }))).into_response(),
     }
 }
 
@@ -1773,6 +1851,7 @@ pub async fn start(pm: PeerMap, port: u16, web_dir: String, password: String) ->
         .route("/api/user-groups", get(user_groups).post(user_group_create))
         .route("/api/user-groups/:guid/rename", post(user_group_rename))
         .route("/api/user-groups/:guid/delete", post(user_group_delete))
+        .route("/api/user-groups/:guid/permissions", post(user_group_permissions))
         .route("/api/user-groups/:guid/members", post(user_group_members))
         .route("/api/user-groups/:guid/access", post(user_group_access))
         .route("/api/settings", get(settings_get).post(settings_set))
@@ -1785,9 +1864,16 @@ pub async fn start(pm: PeerMap, port: u16, web_dir: String, password: String) ->
         .fallback(static_files.into_service())
         .layer(Extension(state));
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let server = match axum::Server::try_bind(&addr) {
+        Ok(server) => server,
+        Err(err) => {
+            log::error!("admin web disabled: cannot bind {}: {}", addr, err);
+            return Ok(());
+        }
+    };
     log::info!("admin web: http://{} (dir: {})", addr, web_dir);
     tokio::spawn(async move {
-        if let Err(err) = axum::Server::bind(&addr).serve(app.into_make_service()).await {
+        if let Err(err) = server.serve(app.into_make_service()).await {
             log::error!("admin web server stopped: {}", err);
         }
     });

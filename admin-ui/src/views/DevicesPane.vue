@@ -1,3 +1,4 @@
+<!-- admin-ui/src/views/DevicesPane.vue：设备列表、在线状态及单台和批量操作。 -->
 <script setup>
 import { ref, computed, h, onMounted, onUnmounted } from 'vue'
 import { createDiscreteApi, NTag, NButton, NPopconfirm, NSpace } from 'naive-ui'
@@ -83,6 +84,7 @@ async function saveNote() {
     await refresh()
   } catch (e) {
     message.error(e.message || '保存失败')
+    return false
   } finally {
     saving.value = false
   }
@@ -99,6 +101,7 @@ async function saveBatchNote() {
     await refresh()
   } catch (e) {
     message.error(e.message || '保存失败')
+    return false
   } finally {
     saving.value = false
   }
@@ -126,6 +129,7 @@ async function saveGroupModal() {
     await refresh()
   } catch (e) {
     message.error(e.message || '保存失败')
+    return false
   } finally {
     saving.value = false
   }
@@ -149,6 +153,7 @@ async function doBatchDelete() {
     await refresh()
   } catch (e) {
     message.error(e.message || '删除失败')
+    return false
   }
 }
 
@@ -230,20 +235,16 @@ function fmtUptime(secs) {
 
 function toggleAuto(val) {
   autoRefresh.value = val
-  if (val) timer = setInterval(() => refresh(true), 5000)
-  else if (timer) {
-    clearInterval(timer)
-    timer = null
-  }
+  if (timer !== null) clearInterval(timer)
+  timer = val ? setInterval(() => refresh(true), 5000) : null
 }
 
-onMounted(async () => {
-  await Promise.all([refresh(false), loadGroups()])
-  timer = setInterval(() => refresh(true), 5000)
+onMounted(() => {
+  toggleAuto(autoRefresh.value)
+  refresh(false)
+  loadGroups()
 })
-onUnmounted(() => {
-  if (timer) clearInterval(timer)
-})
+onUnmounted(() => toggleAuto(false))
 </script>
 
 <template>
