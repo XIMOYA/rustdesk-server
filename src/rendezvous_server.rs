@@ -2065,13 +2065,15 @@ mod tests {
     // 两个并发发送方往同一条连接写加密消息，nonce 顺序必须等于写出顺序，客户端能逐帧解开。
     #[tokio::test]
     async fn concurrent_encrypted_writes_keep_nonce_order() {
-        let key = b"0123456789abcdef0123456789abcdef".to_vec();
+        use sodiumoxide::crypto::secretbox;
+
+        let kb = *b"0123456789abcdef0123456789abcdef";
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let listen_addr = listener.local_addr().unwrap();
         let client = TcpStream::connect(listen_addr).await.unwrap();
         let (server_stream, _) = listener.accept().await.unwrap();
         let (server_sink, _server_rx) = Framed::new(server_stream, BytesCodec::new()).split();
-        let encrypt: EncryptState = Arc::new(Mutex::new(Some(Encrypt::new(key.clone()))));
+        let encrypt: EncryptState = Arc::new(Mutex::new(Some(Encrypt::new(secretbox::Key(kb)))));
         let (writer, _closed) =
             ConnWriter::spawn(Sink::TcpStream(server_sink), encrypt, Duration::from_secs(2));
         let w1 = writer.clone();
@@ -2087,7 +2089,7 @@ mod tests {
             }
         });
         let (_tx, mut rx) = Framed::new(client, BytesCodec::new()).split();
-        let mut dec = Encrypt::new(key);
+        let mut dec = Encrypt::new(secretbox::Key(kb));
         let mut ports = Vec::new();
         for _ in 0..40 {
             let mut frame = tokio::time::timeout(Duration::from_secs(3), rx.next())
