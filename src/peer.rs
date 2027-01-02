@@ -199,4 +199,13 @@ impl PeerMap {
     pub(crate) async fn remove_in_memory(&self, id: &str) {
         self.map.write().await.remove(id);
     }
+
+    // 改 ID 后把内存里的 key 也挪一下
+    #[inline]
+    pub(crate) async fn rename_in_memory(&self, old_id: &str, new_id: &str) {
+        let mut map = self.map.write().await;
+        if let Some(p) = map.remove(old_id) {
+            map.insert(new_id.to_owned(), p);
+        }
+    }
 }

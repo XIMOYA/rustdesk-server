@@ -913,6 +913,16 @@ impl Database {
             .await?;
         Ok(())
     }
+
+    // 改 ID: 把 peer 行的 id 从 old_id 改成 new_id
+    pub async fn rename_peer(&self, old_id: &str, new_id: &str) -> ResultType<()> {
+        sqlx::query("update peer set id = ? where id = ?")
+            .bind(new_id)
+            .bind(old_id)
+            .execute(self.pool.get().await?.deref_mut())
+            .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

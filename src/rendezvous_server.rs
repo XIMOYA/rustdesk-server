@@ -328,6 +328,72 @@ impl RendezvousServer {
         }
     }
 
+    // 处理客户端「更改 ID」: RegisterPk { old_id, id: 新ID, uuid, pk 空 }
+    // 校验 uuid 一致后把 peer 的 id 从 old_id 改成新 ID, 并回 RegisterPkResponse(OK)
+    #[inline]
+    async fn handle_change_id(
+        &mut self,
+        rk: &RegisterPk,
+        addr: SocketAddr,
+    ) -> (Option<RendezvousMessage>, register_pk_response::Result, String) {
+        let mk_res = |res: register_pk_response::Result| -> RendezvousMessage {
+            let mut msg_out = RendezvousMessage::new();
+            msg_out.set_register_pk_response(RegisterPkResponse {
+                result: res.into(),
+                ..Default::default()
+            });
+            msg_out
+        };
+        let new_id = rk.id.clone();
+        let old_id = rk.old_id.clone();
+        let Some(peer) = self.pm.get(&old_id).await else {
+            log::warn!("change id: old id {} not found", old_id);
+            return (Some(mk_res(UUID_MISMATCH)), UUID_MISMATCH, new_id);
+        };
+        if peer.read().await.uuid != rk.uuid {
+            log::warn!("change id: uuid mismatch for {}", old_id);
+            return (Some(mk_res(UUID_MISMATCH)), UUID_MISMATCH, new_id);
+        }
+        if new_id.len() < 6 {
+            return (
+                Some(mk_res(register_pk_response::Result::INVALID_ID_FORMAT)),
+                register_pk_response::Result::INVALID_ID_FORMAT,
+                new_id,
+            );
+        }
+        if new_id != old_id {
+            if let Some(existing) = self.pm.get(&new_id).await {
+                if existing.read().await.uuid != rk.uuid {
+                    return (
+                        Some(mk_res(register_pk_response::Result::ID_EXISTS)),
+                        register_pk_response::Result::ID_EXISTS,
+                        new_id,
+                    );
+                }
+            }
+            if let Err(err) = self.pm.db.rename_peer(&old_id, &new_id).await {
+                log::warn!("change id: {} -> {} failed: {}", old_id, new_id, err);
+                return (
+                    Some(mk_res(register_pk_response::Result::SERVER_ERROR)),
+                    register_pk_response::Result::SERVER_ERROR,
+                    new_id,
+                );
+            }
+            self.pm.rename_in_memory(&old_id, &new_id).await;
+        }
+        {
+            let mut w = peer.write().await;
+            w.socket_addr = addr;
+            w.last_reg_time = Instant::now();
+        }
+        log::info!("peer id changed: {} -> {}", old_id, new_id);
+        (
+            Some(mk_res(register_pk_response::Result::OK)),
+            register_pk_response::Result::OK,
+            new_id,
+        )
+    }
+
     // RegisterPk 的共用逻辑(UDP/TCP 两条路径都走这里)。
     // 返回 (应答消息, 结果码, peer id); 原版 UDP 分支对空 uuid/pk 不发应答, 这里用 None 表示。
     #[inline]
@@ -346,6 +412,11 @@ impl RendezvousServer {
         };
         let id = rk.id.clone();
         if rk.uuid.is_empty() || rk.pk.is_empty() {
+            // 客户端「更改 ID」: RegisterPk 带 old_id + 新 id + uuid, 但 pk 为空。
+            // 原版这里直接 return 不发应答, 客户端等不到 RegisterPkResponse 就报 Unknown error
+            if !rk.old_id.is_empty() && !rk.id.is_empty() && !rk.uuid.is_empty() {
+                return self.handle_change_id(&rk, addr).await;
+            }
             return (None, register_pk_response::Result::OK, id);
         }
         let ip = addr.ip().to_string();
