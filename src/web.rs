@@ -1,6 +1,7 @@
 // src/web.rs
 // 管理页后端：/api/* JSON 接口 + admin-ui 构建产物的静态托管
 // 启动方式：hbbs --web-port=21114 --web-dir=./admin（密码走环境变量 WEB_ADMIN_PASSWORD）
+use crate::common::get_arg_or;
 use crate::{database::PeerChange, peer::PeerMap};
 use axum::{
     extract::{OriginalUri, Path},
@@ -450,6 +451,19 @@ fn parse_device_group(s: &str) -> Result<Option<Vec<u8>>, Response> {
         return Ok(None);
     }
     parse_guid(s).map(Some).ok_or_else(|| bad_request("设备组 GUID 不合法"))
+}
+
+// 给客户端填写的 API 服务器地址：优先 PUBLIC_API_URL / --public-api-url，
+// 没配置时返回 null，前端显示当前访问地址并提示按客户端可达地址替换。
+fn public_api_url() -> Option<String> {
+    let url = std::env::var("PUBLIC_API_URL")
+        .unwrap_or_else(|_| get_arg_or("public-api-url", String::new()));
+    let url = url.trim().trim_end_matches('/');
+    if url.is_empty() {
+        None
+    } else {
+        Some(url.to_owned())
+    }
 }
 
 async fn audit(st: &WebState, action: &str, detail: &str) {
@@ -1397,7 +1411,7 @@ async fn settings_get(
         .ok()
         .flatten()
         .unwrap_or_else(|| "0".to_string());
-    Json(json!({ "access_control": ac })).into_response()
+    Json(json!({ "access_control": ac, "public_api_url": public_api_url() })).into_response()
 }
 
 #[derive(Deserialize)]

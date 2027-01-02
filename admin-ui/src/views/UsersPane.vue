@@ -8,7 +8,8 @@ const { message } = createDiscreteApi(['message'])
 
 const loading = ref(false)
 const users = ref([])
-const apiServer = window.location.origin
+const apiOrigin = window.location.origin
+const publicApiUrl = ref('')
 
 const createVisible = ref(false)
 const form = ref({
@@ -28,7 +29,9 @@ const pwValue = ref('')
 async function refresh(silent = true) {
   if (!silent) loading.value = true
   try {
-    users.value = (await api.users()).users
+    const [u, st] = await Promise.all([api.users(), api.settings()])
+    users.value = u.users
+    publicApiUrl.value = st.public_api_url || ''
   } catch (e) {
     if (e.unauthorized) return window.location.reload()
     if (!silent) message.error(e.message || '加载失败')
@@ -147,7 +150,8 @@ onMounted(() => refresh(false))
       <n-button size="small" type="primary" @click="createVisible = true">新建用户</n-button>
       <n-button size="small" :loading="loading" @click="refresh(false)">刷新</n-button>
       <n-text depth="3" style="font-size: 12px">
-        客户端「设置 → 网络 → API 服务器」填 {{ apiServer }} 并登录账号后，会同步通讯录和「我的设备」
+        客户端「设置 → 网络 → API 服务器」填 {{ publicApiUrl || apiOrigin }} 并登录账号后，会同步通讯录和「我的设备」
+        <template v-if="!publicApiUrl">（未配置 PUBLIC_API_URL，这里是当前访问地址，请按客户端实际可达的地址替换）</template>
       </n-text>
     </n-space>
 

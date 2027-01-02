@@ -124,6 +124,15 @@ impl PeerMap {
         Ok(pm)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn in_memory() -> ResultType<Self> {
+        Ok(Self {
+            map: Default::default(),
+            mutations: Default::default(),
+            db: database::Database::in_memory().await?,
+        })
+    }
+
     #[inline]
     pub(crate) async fn update_pk(
         &self,

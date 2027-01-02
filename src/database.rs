@@ -78,6 +78,22 @@ impl Database {
         Ok(db)
     }
 
+    // 测试用内存库：单连接池始终复用同一个内存实例，也不在磁盘上留文件。
+    #[cfg(test)]
+    pub(crate) async fn in_memory() -> ResultType<Database> {
+        let db = Database {
+            pool: Pool::new(
+                DbPool {
+                    url: "sqlite::memory:".to_owned(),
+                },
+                1,
+            ),
+        };
+        let _ = db.pool.get().await?;
+        db.create_tables().await?;
+        Ok(db)
+    }
+
     async fn create_tables(&self) -> ResultType<()> {
         sqlx::query!(
             "

@@ -24,7 +24,8 @@ fn main() -> ResultType<()> {
         , --mask=[MASK] 'Determine if the connection comes from LAN, e.g. 192.168.0.0/16'
         -k, --key=[KEY] 'Only allow the client with the same key'
         , --web-port=[NUMBER(default=0)] 'Sets the port of the admin web page, 0 to disable'
-        , --web-dir=[PATH] 'Sets the directory of admin web static files'",
+        , --web-dir=[PATH] 'Sets the directory of admin web static files'
+        , --public-api-url=[URL] 'Sets the API URL shown to clients in the admin console'",
     );
     init_args(&args, "hbbs", "RustDesk ID/Rendezvous Server");
     let port = get_arg_or("port", RENDEZVOUS_PORT.to_string()).parse::<i32>()?;
