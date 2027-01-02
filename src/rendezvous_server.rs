@@ -815,12 +815,15 @@ impl RendezvousServer {
                     }
                     msg_out.set_relay_response(rr);
                     allow_err!(self.send_to_tcp_sync(msg_out, addr_b).await);
+                    return FrameStatus::Valid;
                 }
                 Some(rendezvous_message::Union::PunchHoleSent(phs)) => {
                     allow_err!(self.handle_hole_sent(phs, addr, None).await);
+                    return FrameStatus::Valid;
                 }
                 Some(rendezvous_message::Union::LocalAddr(la)) => {
                     allow_err!(self.handle_local_addr(la, addr, None).await);
+                    return FrameStatus::Valid;
                 }
                 Some(rendezvous_message::Union::TestNatRequest(tar)) => {
                     let mut msg_out = RendezvousMessage::new();
@@ -836,6 +839,7 @@ impl RendezvousServer {
                     }
                     msg_out.set_test_nat_response(res);
                     allow_err!(writer.send_msg(msg_out).await);
+                    return FrameStatus::Valid;
                 }
                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
                     let Some(reg) = registration else {
